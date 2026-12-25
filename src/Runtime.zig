@@ -69,11 +69,12 @@ pub fn init(rt: *Runtime, gpa: Allocator, options: Options) InitError!void {
         .cached_stacks = options.cached_stacks,
         .max_tasks = options.max_tasks,
         .ring_entries = options.ring_entries,
+        .blocking = rt.blocking,
     });
 }
 
 /// Must be called from the first fiber, after every task was awaited or
-/// canceled. Panics otherwise.
+/// canceled. Panics otherwise. Other threads must have stopped using the `Io`.
 pub fn deinit(rt: *Runtime) void {
     rt.scheduler.deinit();
     rt.threaded.deinit();
@@ -81,11 +82,14 @@ pub fn deinit(rt: *Runtime) void {
 }
 
 pub fn io(rt: *Runtime) Io {
-    return .{ .userdata = rt, .vtable = &vtable };
+    // The same as that of `blocking`: `std.Progress` compares it when a
+    // child process is spawned.
+    return .{ .userdata = &rt.threaded, .vtable = &vtable };
 }
 
 pub fn from(userdata: ?*anyopaque) *Runtime {
-    return @ptrCast(@alignCast(userdata.?));
+    const threaded: *Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    return @alignCast(@fieldParentPtr("threaded", threaded));
 }
 
 pub fn isOwner(rt: *const Runtime) bool {

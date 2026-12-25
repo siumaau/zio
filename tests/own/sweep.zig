@@ -24,7 +24,7 @@ const Injector = struct {
     const Moment = enum { before_the_call, during_the_call };
 
     const vtable = forward.table(@This());
-    const io: Io = .{ .userdata = backend.runtime, .vtable = &vtable };
+    const io: Io = .{ .userdata = backend.io.userdata, .vtable = &vtable };
 
     pub fn call(comptime name: []const u8, args: anytype) forward.Result(name) {
         const scheduler = &backend.runtime.scheduler;

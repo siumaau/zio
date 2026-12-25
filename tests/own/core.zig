@@ -1,5 +1,6 @@
 //! Tasks, cancellation, parking and other threads.
 const std = @import("std");
+const linux = std.os.linux;
 const Io = std.Io;
 const testing = std.testing;
 const expect = testing.expect;
@@ -475,6 +476,215 @@ test "futex wake counts" {
         try expectEqual(total, woken);
     }
     try group.await(io);
+}
+
+fn returnAtOnce() void {}
+
+test "waking tasks without a system call" {
+    const S = struct {
+        fn wait(word: *u32) void {
+            io.futexWaitUncancelable(u32, word, 0);
+        }
+    };
+    const stats = &@import("backend").runtime.scheduler.ring.stats;
+    var word: u32 = 0;
+    // The first wait starts to listen for other threads.
+    var future = try io.concurrent(S.wait, .{&word});
+    try util.sleepMs(io, 1);
+    io.futexWake(u32, &word, 1);
+    future.await(io);
+    const before = stats.submitted_ops;
+    for (0..100) |_| {
+        future = try io.concurrent(S.wait, .{&word});
+        // Lets the task run up to its wait.
+        var other = try io.concurrent(returnAtOnce, .{});
+        other.await(io);
+        io.futexWake(u32, &word, 1);
+        future.await(io);
+    }
+    try expectEqual(before, stats.submitted_ops);
+}
+
+test "a wake is not lost to a canceled task" {
+    const S = struct {
+        fn wait(word: *u32, woken: *u32) Io.Cancelable!void {
+            try io.futexWait(u32, word, 0);
+            woken.* += 1;
+        }
+    };
+    var word: u32 = 0;
+    // Canceled first: the wake goes to the other one.
+    {
+        var woken = [_]u32{ 0, 0 };
+        var a = try io.concurrent(S.wait, .{ &word, &woken[0] });
+        var b = try io.concurrent(S.wait, .{ &word, &woken[1] });
+        try util.sleepMs(io, 1);
+        try expectError(error.Canceled, a.cancel(io));
+        io.futexWake(u32, &word, 1);
+        try b.await(io);
+        try expectEqual([_]u32{ 0, 1 }, woken);
+    }
+    // Woken first: the task reports that instead.
+    {
+        var woken: u32 = 0;
+        var a = try io.concurrent(S.wait, .{ &word, &woken });
+        try util.sleepMs(io, 1);
+        io.futexWake(u32, &word, 1);
+        try a.cancel(io);
+        try expectEqual(1, woken);
+    }
+}
+
+test "tasks with and without a timeout and threads wait together" {
+    const S = struct {
+        fn task(word: *u32, woken: *std.atomic.Value(u32), timeout: Io.Timeout) void {
+            io.futexWaitTimeout(u32, word, 0, timeout) catch return;
+            _ = woken.fetchAdd(1, .monotonic);
+        }
+        fn thread(word: *u32, woken: *std.atomic.Value(u32)) void {
+            io.futexWaitUncancelable(u32, word, 0);
+            _ = woken.fetchAdd(1, .monotonic);
+        }
+        fn wake(word: *u32, n: u32) void {
+            io.futexWake(u32, word, n);
+        }
+    };
+    for ([_]bool{ false, true }) |from_thread| {
+        var word: u32 = 0;
+        var woken: std.atomic.Value(u32) = .init(0);
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (0..4) |_| try group.concurrent(io, S.task, .{ &word, &woken, .none });
+        for (0..4) |_| try group.concurrent(io, S.task, .{ &word, &woken, util.ms(60_000) });
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, S.thread, .{ &word, &woken });
+        try util.sleepMs(io, 50);
+        // Each wakes exactly as many as it says.
+        for ([_]u32{ 1, 2, 3, 1, 100 }, [_]u32{ 1, 3, 6, 7, 12 }) |n, total| {
+            if (from_thread) {
+                const waker = try std.Thread.spawn(.{}, S.wake, .{ &word, n });
+                waker.join();
+            } else S.wake(&word, n);
+            const start = Io.Timestamp.now(io, .awake);
+            while (woken.load(.monotonic) < total and util.elapsedMs(io, start) < 10_000) try util.sleepMs(io, 1);
+            try util.sleepMs(io, 5);
+            try expectEqual(total, woken.load(.monotonic));
+        }
+        try group.await(io);
+        for (threads) |t| t.join();
+    }
+}
+
+test "listening for other threads after a completion was reaped early" {
+    const S = struct {
+        fn wait(word: *u32) void {
+            io.futexWaitUncancelable(u32, word, 0);
+        }
+        fn wakeLater(word: *u32) void {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+            // The other thread may not even be waiting yet.
+            @atomicStore(u32, word, 1, .release);
+            io.futexWake(u32, word, 1);
+        }
+    };
+    const scheduler = &@import("backend").runtime.scheduler;
+    // Someone has to be waiting for the runtime to listen.
+    var other: u32 = 0;
+    var future = try io.concurrent(S.wait, .{&other});
+    try util.sleepMs(io, 1);
+    // As if a thread were late to announce waiters that were found already
+    _ = scheduler.futex.signal.fetchAdd(1, .release);
+    _ = linux.futex_3arg(&scheduler.futex.signal.raw, .{ .cmd = .WAKE, .private = true }, 1);
+    // The next look at the ring happens although nothing is ready.
+    scheduler.switches = std.math.maxInt(u32);
+    var word: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, S.wakeLater, .{&word});
+    io.futexWaitUncancelable(u32, &word, 0);
+    thread.join();
+    io.futexWake(u32, &other, 1);
+    future.await(io);
+}
+
+test "a wake is for one address only" {
+    // Far more than there are buckets in the table
+    const n = 2000;
+    const S = struct {
+        var words: [n]u32 = @splat(0);
+        var woken: [n]bool = @splat(false);
+        fn wait(i: usize) void {
+            io.futexWaitUncancelable(u32, &words[i], 0);
+            woken[i] = true;
+        }
+    };
+    var group: Io.Group = .init;
+    for (0..n) |i| try group.concurrent(io, S.wait, .{i});
+    try util.sleepMs(io, 1);
+    // The last ones first, so that others come before them in their buckets
+    for (0..n) |i| {
+        io.futexWake(u32, &S.words[n - 1 - i], 1);
+        if (i % 100 == 0) try util.sleepMs(io, 0);
+        if (i % 100 == 0) try expectEqual(i + 1, std.mem.countScalar(bool, &S.woken, true));
+        if (i % 100 == 0) try expect(S.woken[n - 1 - i]);
+    }
+    try group.await(io);
+}
+
+test "tasks do not starve a waiting thread" {
+    const S = struct {
+        fn thread(word: *u32, woken: *std.atomic.Value(bool)) void {
+            io.futexWaitUncancelable(u32, word, 0);
+            woken.store(true, .release);
+        }
+        fn task(word: *u32, stop: *bool) void {
+            while (!stop.*) io.futexWaitUncancelable(u32, word, 0);
+        }
+    };
+    var word: u32 = 0;
+    var woken: std.atomic.Value(bool) = .init(false);
+    var stop = false;
+    var group: Io.Group = .init;
+    for (0..4) |_| try group.concurrent(io, S.task, .{ &word, &stop });
+    const thread = try std.Thread.spawn(.{}, S.thread, .{ &word, &woken });
+    try util.sleepMs(io, 20);
+    // One at a time, while there is always a task to wake.
+    for (0..1000) |_| {
+        if (woken.load(.acquire)) break;
+        io.futexWake(u32, &word, 1);
+        try util.sleepMs(io, 1);
+    }
+    const in_time = woken.load(.acquire);
+    stop = true;
+    word = 1;
+    io.futexWake(u32, &word, std.math.maxInt(u32));
+    thread.join();
+    try group.await(io);
+    try expect(in_time);
+}
+
+test "threads wake tasks that are being canceled" {
+    const rounds = 3000;
+    const S = struct {
+        fn wake(word: *std.atomic.Value(u32), stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.monotonic)) io.futexWake(u32, &word.raw, 1);
+        }
+        fn wait(word: *std.atomic.Value(u32)) Io.Cancelable!void {
+            try io.futexWait(u32, &word.raw, 0);
+        }
+    };
+    var word: std.atomic.Value(u32) = .init(0);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var threads: [3]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, S.wake, .{ &word, &stop });
+    defer {
+        stop.store(true, .monotonic);
+        for (threads) |t| t.join();
+    }
+    for (0..rounds) |i| {
+        var futures: [4]Io.Future(Io.Cancelable!void) = undefined;
+        for (&futures) |*f| f.* = try io.concurrent(S.wait, .{&word});
+        if (i % 2 == 0) try util.sleepMs(io, 0);
+        for (&futures) |*f| f.cancel(io) catch |err| try expectEqual(error.Canceled, err);
+    }
 }
 
 // Other threads

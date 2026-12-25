@@ -5,6 +5,7 @@ const Io = std.Io;
 const assert = std.debug.assert;
 
 const Runtime = @import("Runtime.zig");
+const Futex = @import("Futex.zig");
 const Scheduler = @import("Scheduler.zig");
 const time = @import("time.zig");
 
@@ -120,7 +121,7 @@ pub fn tryRun(rt: *Runtime, comptime R: type, function: anytype, args: anytype) 
             // used as a key by the wake, and a stray wake is harmless.
             const done = &job.call.done;
             @atomicStore(u32, done, 1, .release);
-            time.futexWake(null, done, 1);
+            _ = Futex.wakeKernel(done, 1);
         }
     };
     var job: Job = .{
@@ -140,7 +141,7 @@ pub fn tryRun(rt: *Runtime, comptime R: type, function: anytype, args: anytype) 
         if (self.cancel.protection == .unblocked)
             self.waiting = .{ .custom = &job.call.interrupt };
     }
-    while (@atomicLoad(u32, &job.call.done, .acquire) == 0) time.waitFutex(s, &job.call.done, 0);
+    while (@atomicLoad(u32, &job.call.done, .acquire) == 0) time.waitKernelFutex(s, &job.call.done, 0);
     self.waiting = .nothing;
     job.call.finish();
 

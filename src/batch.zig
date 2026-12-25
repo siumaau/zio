@@ -107,7 +107,7 @@ const Entry = struct {
     fn runTask(context: *const anyopaque, _: *anyopaque) void {
         const entry: *Entry = @as(*const *Entry, @ptrCast(@alignCast(context))).*;
         const rt: *Runtime = @alignCast(@fieldParentPtr("scheduler", entry.state.scheduler));
-        entry.task_result = operations.operate(rt, entry.request.operation) catch |err| switch (err) {
+        entry.task_result = rt.io().operate(entry.request.operation) catch |err| switch (err) {
             error.Canceled => null,
         };
         entry.finished();
@@ -381,7 +381,7 @@ fn operateFirst(rt: *Runtime, batch: *Io.Batch) Io.Cancelable!void {
     if (batch.completed.head != .none) return;
     const index = popSubmitted(batch).?;
     const operation = batch.storage[index].submission.operation;
-    const result = operations.operate(rt, operation) catch |err| {
+    const result = rt.io().operate(operation) catch |err| {
         pushSubmitted(batch, index, operation);
         return err;
     };

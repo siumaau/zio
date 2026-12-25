@@ -48,6 +48,8 @@ pub const Op = struct {
     flags: u32 = undefined,
     /// Called when the completion is reaped, on the scheduler thread.
     notify: *const fn (*Op) void,
+    /// Not part of `in_flight`, since it does not belong to any task.
+    background: bool = false,
 
     pub fn userData(op: *Op) u64 {
         return @intFromPtr(op);
@@ -130,7 +132,7 @@ fn free(ring: *Ring) u32 {
 pub fn submit(ring: *Ring, op: *Op, sqe: *const Sqe) void {
     assert(op.state != .in_flight);
     op.state = .in_flight;
-    ring.in_flight += 1;
+    if (!op.background) ring.in_flight += 1;
     ring.stats.submitted_ops += 1;
     const entry = ring.uring.get_sqe() catch unreachable; // reserved
     entry.* = sqe.*;
@@ -252,7 +254,7 @@ pub fn reap(ring: *Ring) void {
             if (cqe.user_data == ignored) continue;
             const op: *Op = @ptrFromInt(cqe.user_data);
             assert(op.state == .in_flight);
-            ring.in_flight -= 1;
+            if (!op.background) ring.in_flight -= 1;
             ring.stats.completed_ops += 1;
             op.result = cqe.res;
             op.flags = cqe.flags;

@@ -5,11 +5,11 @@
 //!
 //! Invariants:
 //! 1. Only the owner thread touches the ring, the ready queue and task
-//!    records. Other threads interact through futexes only.
+//!    records. Other threads interact through `Futex` only.
 //! 2. A fiber is in exactly one `State`, and in the ready queue at most once.
 //! 3. A parked fiber checks its own condition in a loop. Wakes may be
-//!    spurious; none is lost, because whoever makes the condition true runs
-//!    on the owner thread and calls `wake` afterwards.
+//!    spurious; none is lost, because `wake` is called on the owner thread
+//!    after the condition has become true.
 //! 4. Memory and descriptors lent to the kernel stay valid until the
 //!    completion of that very operation is reaped. An `Op` on a fiber's stack
 //!    is safe because the fiber does not return before that.
@@ -32,6 +32,7 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 
 const Context = @import("context.zig").Context;
+const Futex = @import("Futex.zig");
 const Ring = @import("Ring.zig");
 const StackPool = @import("StackPool.zig");
 
@@ -40,6 +41,7 @@ stacks: StackPool,
 max_tasks: usize,
 main: Fiber,
 current: *Fiber,
+futex: Futex,
 ready: Queue = .{},
 /// A finished group task whose stack is still in use. Released by the next
 /// fiber to run.
@@ -59,6 +61,8 @@ pub const Options = struct {
     cached_stacks: usize,
     max_tasks: usize,
     ring_entries: u16,
+    /// `Io.Threaded`
+    blocking: Io,
 };
 
 /// The calling thread becomes the owner, and its stack the main fiber.
@@ -70,6 +74,7 @@ pub fn init(s: *Scheduler, options: Options) Ring.InitError!void {
         .max_tasks = options.max_tasks,
         .main = .{ .state = .running, .cancel = &s.main.own_cancel },
         .current = &s.main,
+        .futex = .{ .blocking = options.blocking },
     };
     active = s;
 }
@@ -78,6 +83,7 @@ pub fn deinit(s: *Scheduler) void {
     if (active != s) @panic("a runtime must be deinitialized on its own thread");
     if (s.current != &s.main) @panic("a runtime must not be deinitialized by one of its tasks");
     if (s.stacks.live != 0) @panic("tasks were neither awaited nor canceled");
+    s.futex.deinit(s);
     s.stacks.deinit();
     s.ring.deinit();
     active = null;
@@ -189,6 +195,9 @@ fn nextReady(s: *Scheduler) *Fiber {
             s.switches = 0;
             s.ring.poll(0);
         }
+        // No completion may be reaped between this and blocking: it could be
+        // the one that listens for other threads.
+        s.futex.listen(s);
         if (s.ready.pop()) |f| {
             s.switches += 1;
             return f;

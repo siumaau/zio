@@ -46,6 +46,9 @@ pub fn main(init: std.process.Init) !void {
   returns `error.ConcurrencyUnavailable`. Futures, groups with tasks, and
   batches with pending operations belong to the runtime's thread if they were
   started there. Using them on another one panics.
+* Everyone who uses a mutex, event or queue must use it through the `Io` of the
+  same runtime. Waking through another `Io`, or with the system call, does not
+  reach the tasks. Other threads must be done with the `Io` before `deinit`.
 * Each task has a stack of 16 MiB of address space by default. Only what is
   touched takes memory. Overflow hits a guard region of 1 MiB and crashes the
   program. In ReleaseFast and ReleaseSmall, which do not probe the stack, a

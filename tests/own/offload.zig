@@ -138,6 +138,26 @@ test "a canceled wait leaves the child alone" {
     child.kill(io);
 }
 
+test "progress of a child" {
+    // Where a parent would read the progress of this process
+    const pipe: util.Pair = try .pipe();
+    defer pipe.close();
+    var buffer: [32]u8 = undefined;
+    const variable = try std.mem.printSentinel(&buffer, "ZIG_PROGRESS={d}", .{pipe.fds[1]}, 0);
+    const S = struct {
+        fn f(rt: *zio.Runtime) !void {
+            const root = std.Progress.start(rt.io(), .{});
+            defer root.end();
+            try testing.expect(root.index != .none);
+            const node = root.start("child", 0);
+            defer node.end();
+            var child = try std.process.spawn(rt.io(), .{ .argv = &.{"/bin/true"}, .progress_node = node });
+            try expectEqual(0, (try child.wait(rt.io())).exited);
+        }
+    };
+    try util.withRuntime(.{ .environ = .{ .block = .{ .slice = &.{variable} } } }, S.f);
+}
+
 test "output of a child" {
     const result = try std.process.run(testing.allocator, io, .{
         .argv = &.{ "sh", "-c", "echo out; echo err >&2" },

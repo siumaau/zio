@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const linux = std.os.linux;
 
+const Futex = @import("Futex.zig");
 const Ring = @import("Ring.zig");
 const Runtime = @import("Runtime.zig");
 const Scheduler = @import("Scheduler.zig");
@@ -66,20 +67,13 @@ pub fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
                     if (now(rt, target.clock).nanoseconds >= target.raw.nanoseconds) return;
                     // Reading the clock costs less CPU time than is missing.
                     // Do not spin until it adds up.
-                    try sleep(rt, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } });
+                    try rt.io().sleep(.fromMilliseconds(1), .awake);
                 },
             },
             else => {},
         }
         try s.checkCancel();
     }
-}
-
-const futex_flags: linux.FUTEX2_FLAGS = .{ .size = .U32, .private = true };
-
-fn prepFutexWait(sqe: *linux.io_uring_sqe, ptr: *const u32, expected: u32) void {
-    sqe.prep_rw(.FUTEX_WAIT, @bitCast(futex_flags), @intFromPtr(ptr), 0, expected);
-    sqe.addr3 = std.math.maxInt(u32); // matches any waker
 }
 
 pub fn futexWait(
@@ -89,17 +83,26 @@ pub fn futexWait(
     timeout: Io.Timeout,
 ) Io.Cancelable!void {
     const rt: *Runtime = .from(userdata);
-    if (!rt.isOwner())
-        return rt.blocking.vtable.futexWait(rt.blocking.userdata, ptr, expected, timeout);
     const s = &rt.scheduler;
+    if (!rt.isOwner()) {
+        s.futex.enterKernel(ptr);
+        defer s.futex.leaveKernel(ptr);
+        return rt.blocking.vtable.futexWait(rt.blocking.userdata, ptr, expected, timeout);
+    }
     try s.checkCancel();
-    const deadline = deadlineFrom(rt, timeout);
+    const deadline = deadlineFrom(rt, timeout) orelse {
+        // A cancel request that came too late waits for the next cancelation
+        // point.
+        if (!s.futex.wait(s, ptr, expected, .cancelable)) try s.checkCancel();
+        return;
+    };
+    s.futex.enterKernel(ptr);
+    defer s.futex.leaveKernel(ptr);
     var sqe: linux.io_uring_sqe = undefined;
-    prepFutexWait(&sqe, ptr, expected);
-    const result = s.perform(&sqe, if (deadline) |*d| d else null, .cancelable);
+    Futex.prepWait(&sqe, ptr, expected);
+    const result = s.perform(&sqe, &deadline, .cancelable);
     switch (Ring.errnoOf(result)) {
-        // Woken up, or the value was a different one. A cancel request that
-        // came too late waits for the next cancelation point.
+        // Woken up, or the value was a different one.
         .SUCCESS, .AGAIN => {},
         // Canceled by a request or by the deadline. The latter is an ordinary
         // return: callers check the clock.
@@ -109,27 +112,23 @@ pub fn futexWait(
 
 pub fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
     const rt: *Runtime = .from(userdata);
-    if (!rt.isOwner())
+    const s = &rt.scheduler;
+    if (!rt.isOwner()) {
+        s.futex.enterKernel(ptr);
+        defer s.futex.leaveKernel(ptr);
         return rt.blocking.vtable.futexWaitUncancelable(rt.blocking.userdata, ptr, expected);
-    waitFutex(&rt.scheduler, ptr, expected);
+    }
+    _ = s.futex.wait(s, ptr, expected, .uncancelable);
 }
 
-/// Not a cancelation point.
-pub fn waitFutex(s: *Scheduler, ptr: *const u32, expected: u32) void {
-    var sqe: linux.io_uring_sqe = undefined;
-    prepFutexWait(&sqe, ptr, expected);
-    _ = s.perform(&sqe, null, .uncancelable);
-}
-
-/// Uses the system call on every thread. A wait that is queued in the ring but
-/// not submitted yet cannot be missed: it compares the value when it is
-/// submitted, as if the waiter had called later.
 pub fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
-    _ = userdata;
-    if (max_waiters == 0) return; // the kernel would wake one
-    _ = linux.futex_3arg(
-        ptr,
-        .{ .cmd = .WAKE, .private = true },
-        @min(max_waiters, std.math.maxInt(i32)),
-    );
+    const s = &Runtime.from(userdata).scheduler;
+    s.futex.wake(s, ptr, max_waiters);
+}
+
+/// For words that only `Futex.wakeKernel` is used on. Not a cancelation point.
+pub fn waitKernelFutex(s: *Scheduler, ptr: *const u32, expected: u32) void {
+    var sqe: linux.io_uring_sqe = undefined;
+    Futex.prepWait(&sqe, ptr, expected);
+    _ = s.perform(&sqe, null, .uncancelable);
 }

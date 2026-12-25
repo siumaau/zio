@@ -260,15 +260,52 @@ pub fn lookup(
     options: net.HostName.LookupOptions,
 ) net.HostName.LookupError!void {
     const rt: *Runtime = .from(userdata);
-    const blocking = rt.blocking;
-    const args = .{ blocking.userdata, host_name, resolved, options };
-    if (!rt.isOwner()) return @call(.auto, blocking.vtable.netLookup, args);
+    const args = .{ rt, host_name, resolved, options };
+    if (!rt.isOwner()) return @call(.auto, lookupBlocking, args);
     rt.scheduler.checkCancel() catch |err| {
         resolved.close(rt.io());
         return err;
     };
-    return offload.tryRun(rt, net.HostName.LookupError!void, blocking.vtable.netLookup, args) catch {
+    return offload.tryRun(rt, net.HostName.LookupError!void, &lookupBlocking, args) catch {
         resolved.close(rt.io());
         return error.SystemResources;
     };
+}
+
+/// `Io.Threaded` would wake those who wait for `resolved` through its own
+/// futexes, where no task of the runtime is found. So it gets another queue.
+fn lookupBlocking(
+    rt: *Runtime,
+    host_name: net.HostName,
+    resolved: *Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    const blocking = rt.blocking;
+    defer resolved.close(rt.io());
+    var buffer: [16]net.HostName.LookupResult = undefined;
+    var results: Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    var future = blocking.concurrent(
+        lookupThreaded,
+        .{ blocking, host_name, &results, options },
+    ) catch return error.SystemResources;
+    errdefer future.cancel(blocking) catch {};
+    while (results.getOne(blocking)) |result| {
+        resolved.putOne(rt.io(), result) catch |err| switch (err) {
+            error.Closed => unreachable, // not before this function returns
+            error.Canceled => |e| return e,
+        };
+    } else |err| switch (err) {
+        error.Closed => {},
+        error.Canceled => |e| return e,
+    }
+    return future.await(blocking);
+}
+
+fn lookupThreaded(
+    blocking: Io,
+    host_name: net.HostName,
+    results: *Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    return blocking.vtable.netLookup(blocking.userdata, host_name, results, options);
 }

@@ -31,13 +31,13 @@ beyond `std.Io`, our own DNS resolver, and performance promises.
 | Base | New code. `Io/Uring.zig` is a reference only: it does not compile in 0.17.1 (`Io/Uring.zig:2405`, `:2528`) and its TCP slots are stubs. |
 | Scheduler | One thread, one ring, cooperative stackful fibers. Own context switch, because that of `std.Io.fiber` in 0.17.1 loses registers in optimized builds (ziglang/zig#37728 on Codeberg). |
 | Caller | The thread that calls `init` becomes the main fiber, as in `Io/Uring.zig`. |
-| Foreign threads | Everything but tasks works from any thread. Futex wake is a system call; other calls are passed to an embedded `Io.Threaded`, except batches and connecting with a timeout, which it does not implement correctly. `async` runs eagerly, `concurrent` is unavailable, and awaiting a task or a group, adding to a group with tasks, or using a batch with pending operations of the owner thread panics. |
+| Foreign threads | Everything but tasks works from any thread. Futexes work across threads; other calls are passed to an embedded `Io.Threaded`, except batches and connecting with a timeout, which it does not implement correctly. `async` runs eagerly, `concurrent` is unavailable, and awaiting a task or a group, adding to a group with tasks, or using a batch with pending operations of the owner thread panics. |
 | Stacks | Configurable, default 16 MiB of reserved address space, committed on demand, with a guard region of 1 MiB, a pool and a cap on live stacks. Overflow is fatal, unless a function in a build without stack probes has a frame larger than the guard. |
 | Stack exhaustion | `async` runs the function eagerly; `concurrent` returns `ConcurrencyUnavailable`. |
-| Futex | io_uring `FUTEX_WAIT` with private flags. Needs Linux 6.7. Foreign threads never touch the ring. A deadline is a linked timeout, and both entries are reserved together so that they enter the kernel in one submit. If the kernel stops between them for lack of memory, the operation is canceled. |
+| Futex | Tasks wait in a table in user space, so waking one usually takes no system call. Other threads, and tasks with a timeout, wait in the kernel, the latter with `FUTEX_WAIT` in the ring, which needs Linux 6.7. Each bucket of the table counts them. Foreign threads never touch the ring: they hand over the tasks they wake. A deadline is a linked timeout, and both entries are reserved together so that they enter the kernel in one submit. If the kernel stops between them for lack of memory, the operation is canceled. |
 | Cancellation | Per-task state: pending, delivered, protected. Buffers and stacks are released only after the original operation's own completion arrives, not the cancel request's. A successful completion that races a cancel is kept. |
 | Blocking calls | Run on threads of the embedded `Io.Threaded` while the fiber is parked. The limit on threads is soft: a call that has waited 10 ms tries to add a thread, since blocked calls may depend on one another. If none can be started, the call fails with `SystemResources`, or `-ENOMEM` for a device control; slots that cannot report it block the scheduler. |
-| Name resolution | Offloaded as a whole. It fills the caller's queue directly, which works because every wait and wake is a futex of the kernel. |
+| Name resolution | Offloaded as a whole. It fills a queue of its own, from which the results are passed on, because `Io.Threaded` does not find waiting tasks in the table. |
 | Kernel support | Opcodes are probed in `init`, which fails with a clear error. |
 | Slot status | A comptime table marks every vtable slot `native`, `direct` or `offloaded`; see `SLOTS.md`, which the build checks. |
 
@@ -101,7 +101,7 @@ Alongside M1, without blocking it: run the same suite against lalinsky/zio and
 reactor in a sandbox. The results show where a new runtime adds value. See
 [COMPARISON.md](COMPARISON.md).
 
-After 0.1: several workers with pinned fibers, a user-space futex table, an
+After 0.1: several workers with pinned fibers, an
 epoll fallback.
 
 ## Risks

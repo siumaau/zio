@@ -1,8 +1,9 @@
 //! Switching between stacks.
 //!
-//! `Io.fiber` of Zig 0.17.1 relies on lists of clobbered registers that are
-//! incomplete: x18 and x30 on aarch64, and vector registers on x86_64 without
-//! AVX-512, may keep values of one fiber while another one runs. This is a
+//! `Io.fiber` of Zig 0.17.1 relies on lists of clobbered registers that do not
+//! have the intended effect: x18 is missing on aarch64, and LLVM ignores the
+//! names used for x30 and, without AVX-512, for the vector registers of x86_64.
+//! They may keep values of one fiber while another one runs. This is a
 //! function with the C calling convention instead. The compiler saves what
 //! such a function may change, and it saves the rest itself.
 const std = @import("std");
@@ -24,6 +25,7 @@ pub const Context = extern struct {
         words[slots.argument] = @intFromPtr(argument);
         words[slots.run] = @intFromPtr(run);
         words[slots.pc] = @intFromPtr(&entry);
+        words[slots.control] = floatControl();
         return .{ .sp = @intFromPtr(words) };
     }
 
@@ -36,11 +38,11 @@ pub const Context = extern struct {
 
 /// What `switchStacks` stores, from the lowest address. For x86_64, the word
 /// after `pc` stands for the return address of `run`: null ends stack traces.
-const slots: struct { len: usize, run: usize, argument: usize, pc: usize } = switch (builtin.cpu.arch) {
-    // r15, r14, r13, r12, rbx, rbp, rip, null
-    .x86_64 => .{ .len = 8, .run = 3, .argument = 4, .pc = 6 },
-    // x19 to x28, fp, lr, d8 to d15
-    .aarch64 => .{ .len = 20, .run = 0, .argument = 1, .pc = 11 },
+const slots: struct { len: usize, control: usize, run: usize, argument: usize, pc: usize } = switch (builtin.cpu.arch) {
+    // mxcsr and x87 control word, r15, r14, r13, r12, rbx, rbp, rip, null
+    .x86_64 => .{ .len = 9, .control = 0, .run = 4, .argument = 5, .pc = 7 },
+    // x19 to x28, fp, lr, d8 to d15, fpcr, padding
+    .aarch64 => .{ .len = 22, .control = 20, .run = 0, .argument = 1, .pc = 11 },
     else => |arch| @compileError("unsupported architecture: " ++ @tagName(arch)),
 };
 
@@ -53,8 +55,14 @@ fn switchStacks() callconv(.naked) void {
             \\ pushq %%r13
             \\ pushq %%r14
             \\ pushq %%r15
+            \\ subq $8, %%rsp
+            \\ stmxcsr (%%rsp)
+            \\ fnstcw 4(%%rsp)
             \\ movq %%rsp, (%%rdi)
             \\ movq (%%rsi), %%rsp
+            \\ ldmxcsr (%%rsp)
+            \\ fldcw 4(%%rsp)
+            \\ addq $8, %%rsp
             \\ popq %%r15
             \\ popq %%r14
             \\ popq %%r13
@@ -65,7 +73,7 @@ fn switchStacks() callconv(.naked) void {
             \\ jmpq *%%rcx
             ::: .{ .memory = true }),
         .aarch64 => asm volatile (
-            \\ sub sp, sp, #160
+            \\ sub sp, sp, #176
             \\ stp x19, x20, [sp, #0]
             \\ stp x21, x22, [sp, #16]
             \\ stp x23, x24, [sp, #32]
@@ -76,10 +84,17 @@ fn switchStacks() callconv(.naked) void {
             \\ stp d10, d11, [sp, #112]
             \\ stp d12, d13, [sp, #128]
             \\ stp d14, d15, [sp, #144]
+            \\ mrs x10, fpcr
+            \\ str x10, [sp, #160]
             \\ mov x9, sp
             \\ str x9, [x0]
             \\ ldr x9, [x1]
             \\ mov sp, x9
+            \\ ldr x11, [sp, #160]
+            \\ cmp x10, x11
+            \\ b.eq 0f
+            \\ msr fpcr, x11
+            \\0:
             \\ ldp x19, x20, [sp, #0]
             \\ ldp x21, x22, [sp, #16]
             \\ ldp x23, x24, [sp, #32]
@@ -90,9 +105,31 @@ fn switchStacks() callconv(.naked) void {
             \\ ldp d10, d11, [sp, #112]
             \\ ldp d12, d13, [sp, #128]
             \\ ldp d14, d15, [sp, #144]
-            \\ add sp, sp, #160
+            \\ add sp, sp, #176
             \\ ret
             ::: .{ .memory = true }),
+        else => comptime unreachable,
+    }
+}
+
+/// The rounding mode and the like, which a function has to preserve. A fiber
+/// starts with that of its creator, as a thread does.
+fn floatControl() usize {
+    switch (builtin.cpu.arch) {
+        .x86_64 => {
+            var value: usize = 0;
+            asm volatile (
+                \\ stmxcsr (%%rax)
+                \\ fnstcw 4(%%rax)
+                :
+                : [to] "{rax}" (&value),
+                : .{ .memory = true });
+            // The lowest bits report exceptions and belong to nobody.
+            return value & ~@as(usize, 0x3f);
+        },
+        .aarch64 => return asm volatile ("mrs %[value], fpcr"
+            : [value] "=r" (-> usize),
+        ),
         else => comptime unreachable,
     }
 }
@@ -124,6 +161,9 @@ test Context {
             const count: *usize = @ptrCast(@alignCast(argument));
             while (true) {
                 count.* += 1;
+                std.debug.assert(floatControl() == expected_control);
+                setFloatControl(floatControl() ^ rounding);
+                defer setFloatControl(expected_control);
                 clobber();
                 other.switchTo(&main);
             }
@@ -141,6 +181,30 @@ test Context {
                     \\ mov x17, xzr
                     \\ mov x18, xzr
                     ::: .{ .x17 = true, .x18 = true }),
+                else => comptime unreachable,
+            }
+        }
+
+        var expected_control: usize = undefined;
+        /// One bit of the rounding mode
+        const rounding: usize = switch (builtin.cpu.arch) {
+            .x86_64 => 1 << 13 | 1 << (32 + 10),
+            .aarch64 => 1 << 22,
+            else => unreachable,
+        };
+
+        fn setFloatControl(value: usize) void {
+            switch (builtin.cpu.arch) {
+                .x86_64 => asm volatile (
+                    \\ ldmxcsr (%%rax)
+                    \\ fldcw 4(%%rax)
+                    :
+                    : [from] "{rax}" (&value),
+                    : .{ .memory = true }),
+                .aarch64 => asm volatile ("msr fpcr, %[value]"
+                    :
+                    : [value] "r" (value),
+                ),
                 else => comptime unreachable,
             }
         }
@@ -166,6 +230,7 @@ test Context {
     };
     var count: usize = 0;
     const top: *align(16) anyopaque = @ptrFromInt(@intFromPtr(&S.stack) + S.stack.len);
+    S.expected_control = floatControl();
     S.other = .init(top, S.run, &count);
 
     var integers: [32]u64 = undefined;
@@ -184,5 +249,6 @@ test Context {
         try std.testing.expectEqual(integer_sum, S.integers(&integers));
         try std.testing.expectEqual(float_sum, S.floats(&floats));
         try std.testing.expectEqual(2 * n, count);
+        try std.testing.expectEqual(S.expected_control, floatControl());
     }
 }
