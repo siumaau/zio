@@ -2,3 +2,5 @@
 # several, too. See runner.zig for the format.
 skip own.core.test.waking tasks without a system call
 skip own.core.test.a wake is for one address only
+skip own.go.test.tasks take turns, however long they run (TestPingPongHog)
+skip own.go.test.a lock that is taken again and again (TestMutexFairness)

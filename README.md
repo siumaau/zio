@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
 | Step | |
 |---|---|
 | `test-upstream` | The tests of `std.Io` from the Zig repository, [unmodified](tests/upstream). Upstream skips one of the 53 unconditionally; it is run here as an additional test. |
-| `test-own` | Tests of this project, and 72 adapted from lalinsky/zio: threads, exhaustion, failing system calls, and canceling a program at each of its calls. |
+| `test-own` | Tests of this project, and 72 adapted from lalinsky/zio, some from Go: threads, exhaustion, failing system calls, and canceling a program at each of its calls. |
 | `test-lifecycle` | Data, cancel requests and deadlines racing one another, with stacks and descriptors reused at once. `-Diterations`, `-Dentries`, `-Dseed` |
 | `test-fatal` | Mistakes that must stop the program. |
 | `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it. |

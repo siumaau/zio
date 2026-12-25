@@ -808,3 +808,34 @@ test "blocking calls and tasks on other threads" {
     thread.join();
     try result;
 }
+
+// After `ThreadsAndFibersDontDeadlock` of folly/fibers
+test "tasks and a thread share a lock" {
+    const S = struct {
+        fn thread(mutex: *Io.Mutex, count: *u32) void {
+            for (0..100) |_| {
+                mutex.lockUncancelable(io);
+                count.* += 1;
+                mutex.unlock(io);
+                io.sleep(.fromMicroseconds(100), .awake) catch unreachable;
+            }
+        }
+        fn task(mutex: *Io.Mutex, count: *u32) void {
+            for (0..20) |_| {
+                mutex.lockUncancelable(io);
+                count.* += 1;
+                io.sleep(.fromMicroseconds(20), .awake) catch unreachable;
+                mutex.unlock(io);
+                io.sleep(.fromMicroseconds(100), .awake) catch unreachable;
+            }
+        }
+    };
+    var mutex: Io.Mutex = .init;
+    var count: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, S.thread, .{ &mutex, &count });
+    var group: Io.Group = .init;
+    for (0..100) |_| try group.concurrent(io, S.task, .{ &mutex, &count });
+    try group.await(io);
+    thread.join();
+    try expectEqual(100 + 100 * 20, count);
+}

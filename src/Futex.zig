@@ -31,6 +31,11 @@ blocking: Io,
 const bucket_count = 1 << 9;
 const bucket_shift = 64 - 9;
 
+/// A task that unlocks a mutex and locks it again gives those it woke no chance
+/// on the same thread. So after this many waits in a row for the same address,
+/// whoever wakes a task gives way to it.
+const patience = 16;
+
 const Bucket = struct {
     mutex: Io.Mutex = .init,
     /// Changed at any time, but incremented under the lock.
@@ -72,6 +77,8 @@ const Waiter = struct {
     /// For the thread of the fiber only.
     delivered: bool = false,
     message: Mailbox.Message = .{ .run = receive },
+    /// See `patience`.
+    impatient: bool,
 
     /// It must not be touched afterwards.
     fn deliver(w: *Waiter) void {
@@ -102,7 +109,16 @@ pub fn wait(
 ) bool {
     const self = s.current;
     const bucket = f.bucketOf(ptr);
-    var waiter: Waiter = .{ .address = @intFromPtr(ptr), .fiber = self };
+    if (self.futex_address != @intFromPtr(ptr)) {
+        self.futex_address = @intFromPtr(ptr);
+        self.futex_waits = 0;
+    }
+    self.futex_waits +%= 1;
+    var waiter: Waiter = .{
+        .address = @intFromPtr(ptr),
+        .fiber = self,
+        .impatient = self.futex_waits % patience == 0,
+    };
     bucket.mutex.lockUncancelable(f.blocking);
     if (@atomicLoad(u32, ptr, .acquire) != expected) {
         bucket.mutex.unlock(f.blocking);
@@ -169,11 +185,14 @@ pub fn wake(f: *Futex, ptr: *const u32, max_waiters: u32) void {
     }
     bucket.mutex.unlock(f.blocking);
 
+    var give_way: ?*Scheduler = null;
     while (first) |w| {
         first = w.next;
+        if (w.impatient and w.fiber.home.isCurrent()) give_way = w.fiber.home;
         w.deliver();
     }
     if (in_kernel and left != 0) _ = wakeKernel(ptr, left);
+    if (give_way) |s| s.yield();
 }
 
 pub fn prepWait(sqe: *linux.io_uring_sqe, ptr: *const u32, expected: u32) void {

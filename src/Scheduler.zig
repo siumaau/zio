@@ -137,6 +137,9 @@ pub const Fiber = struct {
     cancel: *Cancel,
     /// What a cancel request has to interrupt. Nothing while protected.
     waiting: Waiting = .nothing,
+    /// For `Futex`: where it waited last, and how often in a row.
+    futex_address: usize = 0,
+    futex_waits: u32 = 0,
 
     const State = enum { running, ready, parked, finished };
 
@@ -202,6 +205,15 @@ pub fn park(s: *Scheduler) void {
     const self = s.current;
     assert(self.state == .running);
     self.state = .parked;
+    s.switchFrom(self);
+}
+
+/// Lets the fibers run that are ready already.
+pub fn yield(s: *Scheduler) void {
+    const self = s.current;
+    assert(self.state == .running);
+    self.state = .ready;
+    s.ready.push(self);
     s.switchFrom(self);
 }
 

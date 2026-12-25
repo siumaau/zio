@@ -13,3 +13,8 @@ Lukas Lalinsky, under the MIT license, which is reproduced at the top of the
 file:
 
 * tests/own/lalinsky.zig, adapted.
+
+It includes software from the Go project (https://go.dev), Copyright 2009 The Go
+Authors, under the BSD license, which is reproduced at the top of the file:
+
+* tests/own/go.zig, adapted.
