@@ -37,34 +37,38 @@ were 32.
 
 | | this project 1 | lalinsky 1 | reactor 1 | this project n | lalinsky n | reactor n | Threaded |
 |---|---|---|---|---|---|---|---|
-| Spawn and await a task | 25633 | 5787 | 9555 | 19044 | 629 | 9773 | 309 |
-| Tasks in groups of 1000 | 18498 | 11836 | 15427 | 1500 | 709 | 2635 | 1670 |
-| Switches between two tasks | 7091 | 3691 | 6152 | 7172 | 3504 | 6204 | 334 |
-| TCP echo, 1 connection | 262 | 247 | 228 | 148 | 142 | 224 | 204 |
-| TCP echo, 64 connections | 310 | 328 | 271 | 1761 | 2394 | 2471 | 2489 |
-| TCP echo, 512 connections | 284 | 298 | 241 | 2284 | 3249 | 2636 | 2681 |
-| 4 KiB cached file reads, 1 task | 289 | 276 | 264 | 290 | 333 | 342 | 2430 |
-| 4 KiB cached file reads, 64 tasks | 1921 | 3995 | 1588 | 4850 | 5585 | 3491 | 22470 |
+| Spawn and await a task | 25903 | 5905 | 9464 | 6463 | 529 | 9704 | 293 |
+| Tasks in groups of 1000 | 20592 | 11740 | 14455 | 2181 | 732 | 2264 | 1343 |
+| Switches between two tasks | 6658 | 3516 | 6016 | 6546 | 3497 | 6054 | 308 |
+| TCP echo, 1 connection | 258 | 244 | 221 | 166 | 163 | 224 | 188 |
+| TCP echo, 64 connections | 318 | 322 | 264 | 2089 | 2563 | 2488 | 2500 |
+| TCP echo, 512 connections | 283 | 293 | 231 | 2441 | 3366 | 2553 | 2317 |
+| 4 KiB cached file reads, 1 task | 318 | 321 | 259 | 285 | 337 | 354 | 2348 |
+| 4 KiB cached file reads, 64 tasks | 1947 | 3145 | 1741 | 5748 | 6417 | 3469 | 21282 |
 
-The computer was busy with other work, so differences below a third mean little.
+Only runs with an otherwise idle computer before and after count. Differences
+below a fifth mean little.
 An echo is a message of 64 bytes there and back, with clients and server in the
 same runtime.
 
 * Tasks are cheap to start, and switching between them is as fast as in reactor.
-* Network throughput is on a par with the others on one thread, and near them on
-  all processors, where it is about eight times as high with 512 connections.
+* Network throughput is on a par with the others on one thread. On all processors
+  it is seven to nine times as high with many connections, which is near reactor
+  and behind lalinsky/zio.
 * Several threads do not help with little to do: a single connection is slower,
-  since its two ends run on different threads, and starting many tiny tasks is
-  far slower, since each may wake up another thread.
+  since its two ends run on different threads, and starting tasks takes longer,
+  since any thread may take them.
+* Other programs that keep all processors busy hurt groups of tiny tasks here more
+  than in reactor: then they were several times slower.
 * Reads of cached files are fastest without a ring.
 
 Earlier runs led to changes here: 1024 stacks are kept for reuse instead of 64,
-waiting tasks are in a futex table in user space, and there can be several
-threads.
+waiting tasks are in a futex table in user space, there can be several threads,
+and idle ones take tasks that have not started.
 
 ## Size
 
-Lines of Zig in `src`, with tests that are kept there: 4100 here, 36800 in
+Lines of Zig in `src`, with tests that are kept there: 4500 here, 36800 in
 reactor, 86400 in lalinsky/zio. Both of them support more systems and do more.
 
 ## Run it
