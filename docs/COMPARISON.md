@@ -37,32 +37,32 @@ were 32.
 
 | | this project | lalinsky 1 | reactor 1 | lalinsky n | reactor n | Threaded |
 |---|---|---|---|---|---|---|
-| Spawn and await a task | 25087 | 4421 | 7149 | 658 | 8028 | 83 |
-| Tasks in groups of 1000 | 20584 | 9764 | 12309 | 773 | 2480 | 1319 |
-| Switches between two tasks | 662 | 2955 | 4909 | 2969 | 4763 | 142 |
-| TCP echo, 1 connection | 205 | 193 | 178 | 63 | 174 | 110 |
-| TCP echo, 64 connections | 251 | 242 | 197 | 941 | 1440 | 1063 |
-| TCP echo, 512 connections | 216 | 206 | 167 | 2013 | 1709 | 1351 |
-| 4 KiB cached file reads, 1 task | 156 | 157 | 132 | 163 | 193 | 2081 |
-| 4 KiB cached file reads, 64 tasks | 856 | 1825 | 697 | 2717 | 1151 | 11741 |
+| Spawn and await a task | 21040 | 4582 | 7350 | 545 | 7339 | 35 |
+| Tasks in groups of 1000 | 18821 | 9825 | 12202 | 378 | 2352 | 883 |
+| Switches between two tasks | 5472 | 2942 | 4719 | 2906 | 4773 | 116 |
+| TCP echo, 1 connection | 187 | 182 | 163 | 41 | 163 | 96 |
+| TCP echo, 64 connections | 223 | 223 | 186 | 562 | 1035 | 885 |
+| TCP echo, 512 connections | 197 | 178 | 161 | 1267 | 1294 | 1049 |
+| 4 KiB cached file reads, 1 task | 150 | 176 | 131 | 133 | 147 | 1928 |
+| 4 KiB cached file reads, 64 tasks | 724 | 1921 | 644 | 1851 | 668 | 8344 |
 
-The computer was busy with other work, so differences below a third mean
-little. An echo is a message of 64 bytes there and back, with clients and server
-in the same runtime.
+The computer was busy with other work, which slows down runtimes with many
+threads the most, and differences below a third mean little. An echo is a message
+of 64 bytes there and back, with clients and server in the same runtime.
 
+* Tasks are cheap to start, and switching between them is as fast as in reactor.
 * On one thread, network throughput is on a par with the others.
-* With many connections, runtimes that use all processors do four to nine
+* With many connections, runtimes that use all processors do three to seven
   times as much. This project uses one.
-* Switching between tasks is slow here, because waking one is a system call. A
-  futex table in user space would avoid that.
 * Reads of cached files are fastest without a ring.
 
-The first run showed groups of 1000 tasks at 107 instead of 20584. Only 64
-stacks were kept for reuse. The default is now 1024.
+An earlier run led to two changes here. Groups of 1000 tasks went from 107 to
+about 20000 by keeping 1024 stacks for reuse instead of 64, and switches from 662
+to about 5500 by keeping waiting tasks in a futex table in user space.
 
 ## Size
 
-Lines of Zig in `src`, with tests that are kept there: 3100 here, 36800 in
+Lines of Zig in `src`, with tests that are kept there: 3600 here, 36800 in
 reactor, 86400 in lalinsky/zio. Both of them support more systems and do more.
 
 ## Run it
