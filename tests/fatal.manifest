@@ -1,10 +1,10 @@
 # See runner.zig for the format.
 crash fatal.test.deinit with a task left, panics: tasks were neither awaited nor canceled
 crash fatal.test.deinit on another thread, panics: must be deinitialized on its own thread
-crash fatal.test.await on another thread, panics: only on the thread of its runtime
+crash fatal.test.await on another thread, panics: only on the threads of its runtime
 crash fatal.test.two runtimes on a thread, panics: this thread has a runtime already
 crash fatal.test.stack overflow, panics: Segmentation fault
 crash fatal.test.deinit with a batch left, panics: a batch with pending operations was not canceled
-crash fatal.test.a batch goes to another thread, panics: only be used on the thread that started them
+crash fatal.test.a batch goes to another thread, panics: only be used on the threads of its runtime
 crash fatal.test.a group is used on two threads, panics: a group with tasks was used on another thread
 crash fatal.test.stack overflow by one large frame, panics: Segmentation fault

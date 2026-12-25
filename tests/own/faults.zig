@@ -122,7 +122,7 @@ test "a storm of signals" {
             const start = Io.Timestamp.now(io, .awake);
             try util.sleepMs(io, 10);
             try expect(util.elapsedMs(io, start) >= 10);
-            n.* += 1;
+            util.increment(n);
         }
         fn sleeperOrFail(n: *u32) void {
             sleeper(n) catch {};

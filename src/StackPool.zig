@@ -13,8 +13,8 @@ stack_size: usize,
 max_cached: usize,
 cached: ?*Free = null,
 cached_len: usize = 0,
-/// Stacks handed out and not returned.
-live: usize = 0,
+/// Shared with the pools of other threads, if there are any.
+spare: ?*Spare = null,
 
 /// ReleaseFast and ReleaseSmall do not probe the stack, so a function whose
 /// frame is larger than this could step over the region. It costs address
@@ -24,7 +24,13 @@ pub const guard_size = std.mem.alignForward(usize, 1024 * 1024, page_size_max);
 pub const Stack = []align(std.heap.page_size_min) u8;
 
 /// Kept at the top of a cached stack, where memory is already committed.
-const Free = struct { next: ?*Free, stack: Stack };
+const Free = struct {
+    next: ?*Free,
+    stack: Stack,
+    /// Only for the first of a list in `Spare`.
+    next_list: ?*Free = null,
+    list_len: usize = 0,
+};
 
 pub fn init(stack_size: usize, max_cached: usize) StackPool {
     return .{
@@ -34,7 +40,6 @@ pub fn init(stack_size: usize, max_cached: usize) StackPool {
 }
 
 pub fn deinit(pool: *StackPool) void {
-    assert(pool.live == 0);
     while (pool.cached) |free| {
         pool.cached = free.next;
         unmap(free.stack);
@@ -43,19 +48,23 @@ pub fn deinit(pool: *StackPool) void {
 }
 
 pub fn acquire(pool: *StackPool) error{OutOfMemory}!Stack {
-    const stack = if (pool.cached) |free| stack: {
-        pool.cached = free.next;
-        pool.cached_len -= 1;
-        break :stack free.stack;
-    } else try map(pool.stack_size);
-    pool.live += 1;
-    return stack;
+    if (pool.cached == null) if (pool.spare) |spare| {
+        pool.cached, pool.cached_len = spare.take();
+    };
+    const free = pool.cached orelse return map(pool.stack_size);
+    pool.cached = free.next;
+    pool.cached_len -= 1;
+    return free.stack;
 }
 
 /// Must not be called while running on `stack`.
 pub fn release(pool: *StackPool, stack: Stack) void {
-    pool.live -= 1;
-    if (pool.cached_len == pool.max_cached) return unmap(stack);
+    if (pool.cached_len == pool.max_cached) {
+        const spare = pool.spare orelse return unmap(stack);
+        if (pool.cached_len == 0 or !spare.give(pool.cached.?, pool.cached_len)) return unmap(stack);
+        pool.cached = null;
+        pool.cached_len = 0;
+    }
     const free: *Free = @ptrFromInt(std.mem.alignBackward(
         usize,
         @intFromPtr(stack.ptr) + stack.len - @sizeOf(Free),
@@ -65,6 +74,49 @@ pub fn release(pool: *StackPool, stack: Stack) void {
     pool.cached = free;
     pool.cached_len += 1;
 }
+
+/// Stacks move between threads in lists as long as the cache of one: some
+/// threads start more tasks than they finish.
+pub const Spare = struct {
+    /// For the lock
+    blocking: std.Io,
+    mutex: std.Io.Mutex = .init,
+    /// Number of stacks to keep.
+    max: usize,
+    len: usize = 0,
+    lists: ?*Free = null,
+
+    fn give(spare: *Spare, list: *Free, len: usize) bool {
+        spare.mutex.lockUncancelable(spare.blocking);
+        defer spare.mutex.unlock(spare.blocking);
+        if (spare.len + len > spare.max) return false;
+        spare.len += len;
+        list.list_len = len;
+        list.next_list = spare.lists;
+        spare.lists = list;
+        return true;
+    }
+
+    fn take(spare: *Spare) struct { ?*Free, usize } {
+        spare.mutex.lockUncancelable(spare.blocking);
+        defer spare.mutex.unlock(spare.blocking);
+        const list = spare.lists orelse return .{ null, 0 };
+        spare.lists = list.next_list;
+        spare.len -= list.list_len;
+        return .{ list, list.list_len };
+    }
+
+    /// Nobody may use it anymore.
+    pub fn deinit(spare: *Spare) void {
+        while (spare.take()[0]) |list| {
+            var next: ?*Free = list;
+            while (next) |free| {
+                next = free.next;
+                unmap(free.stack);
+            }
+        }
+    }
+};
 
 pub fn map(stack_size: usize) error{OutOfMemory}!Stack {
     const len = guard_size + stack_size;

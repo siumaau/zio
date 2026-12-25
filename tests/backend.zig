@@ -17,6 +17,8 @@ const implementation = switch (options.backend) {
 pub const io: Io = implementation.io;
 pub const setUp = implementation.setUp;
 pub const tearDown = implementation.tearDown;
+/// Number of threads that run tasks
+pub const workers = options.workers;
 /// Calls that went through a table of `forward.zig`.
 pub const forwarded = if (@hasDecl(implementation, "calls")) &implementation.calls else {};
 /// The runtime under test, for tests that look behind the interface.
@@ -27,7 +29,12 @@ const Native = struct {
     const io = Native.runtime.io();
 
     fn setUp(gpa: Allocator, environ: std.process.Environ) !void {
-        try Native.runtime.init(gpa, .{ .environ = environ, .ring_entries = options.ring_entries });
+        try Native.runtime.init(gpa, .{
+            .environ = environ,
+            .ring_entries = options.ring_entries,
+            .workers = options.workers,
+            .placement = if (options.balanced) .balanced else .scattered,
+        });
     }
 
     fn tearDown() void {

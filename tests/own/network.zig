@@ -46,7 +46,7 @@ test "many connections at once" {
             }
             try expectError(error.EndOfStream, reader.interface.takeByte());
             try sender.await(io);
-            correct.* += 1;
+            util.increment(correct);
         }
         fn send(stream: net.Stream, seed: u64) !void {
             var prng: std.Random.DefaultPrng = .init(seed);
@@ -145,7 +145,7 @@ test "accept in several tasks" {
         fn f(server: *net.Server, accepted: *u32) void {
             const stream = server.accept(io) catch return;
             stream.close(io);
-            accepted.* += 1;
+            util.increment(accepted);
         }
     };
     var server = try loopback.listen(io, .{});

@@ -27,11 +27,10 @@ const Injector = struct {
     const io: Io = .{ .userdata = backend.io.userdata, .vtable = &vtable };
 
     pub fn call(comptime name: []const u8, args: anytype) forward.Result(name) {
-        const scheduler = &backend.runtime.scheduler;
         // Threads of `Io.Threaded` do not come through here.
-        std.debug.assert(scheduler.isCurrent());
-        calls += 1;
-        if (calls == cancel_at) if (target) |fiber| switch (moment) {
+        const scheduler = backend.runtime.current();
+        const call_index = @atomicRmw(u32, &calls, .Add, 1, .monotonic) + 1;
+        if (call_index == cancel_at) if (target) |fiber| switch (moment) {
             .before_the_call => {
                 requested = true;
                 scheduler.requestCancel(fiber);
@@ -47,7 +46,7 @@ const Injector = struct {
     }
 
     fn forwardCall(comptime name: []const u8, args: anytype) forward.Result(name) {
-        const caller = backend.runtime.scheduler.current;
+        const caller = backend.runtime.current().current;
         const result = @call(.auto, @field(backend.io.vtable, name), args);
         if (@typeInfo(@TypeOf(result)) == .error_union) if (result) |_| {} else |err| {
             if (err == error.Canceled and caller == target) delivered_by = name;
@@ -59,7 +58,7 @@ const Injector = struct {
         // It may have finished meanwhile.
         const fiber = target orelse return;
         requested = true;
-        backend.runtime.scheduler.requestCancel(fiber);
+        backend.runtime.current().requestCancel(fiber);
     }
 };
 
@@ -153,7 +152,7 @@ const Run = struct {
     late: bool = undefined,
 
     fn run(r: *Run) void {
-        Injector.target = backend.runtime.scheduler.current;
+        Injector.target = backend.runtime.current().current;
         r.result = program(Injector.io, r.gpa, r.dir);
         Injector.target = null;
         r.late = if (backend.io.checkCancel()) |_| false else |_| true;
@@ -165,9 +164,9 @@ const Run = struct {
         Injector.delivered_by = "";
         var future = try backend.io.concurrent(run, .{r});
         future.await(backend.io);
-        const scheduler = &backend.runtime.scheduler;
-        try testing.expectEqual(0, scheduler.ring.in_flight);
-        try testing.expectEqual(0, scheduler.stacks.live);
+        for (0..backend.workers) |i|
+            try testing.expectEqual(0, backend.runtime.schedulerAt(i).ring.in_flight);
+        try testing.expectEqual(0, backend.runtime.live.load(.monotonic));
     }
 };
 

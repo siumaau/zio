@@ -442,7 +442,7 @@ pub fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.
     const rt: *Runtime = .from(userdata);
     const blocking = rt.blocking;
     if (!rt.isOwner()) return operateBlocking(blocking, operation);
-    const s = &rt.scheduler;
+    const s = rt.current();
     try s.checkCancel();
     if (operation == .device_io_control) return offload.tryRun(
         rt,
@@ -485,7 +485,7 @@ fn isSeekable(file: File, mode: enum { read, write }) bool {
 }
 
 fn positional(rt: *Runtime, sqe: *const linux.io_uring_sqe) Io.Cancelable!i32 {
-    const s = &rt.scheduler;
+    const s = rt.current();
     while (true) {
         try s.checkCancel();
         const raw = s.perform(sqe, null, .cancelable);

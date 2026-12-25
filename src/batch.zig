@@ -15,6 +15,7 @@ const Index = Io.Operation.OptionalIndex;
 const assert = std.debug.assert;
 const linux = std.os.linux;
 
+const Mailbox = @import("Mailbox.zig");
 const Ring = @import("Ring.zig");
 const Runtime = @import("Runtime.zig");
 const Scheduler = @import("Scheduler.zig");
@@ -24,8 +25,12 @@ const time = @import("time.zig");
 
 /// Allocated while a batch has pending operations.
 const State = struct {
+    /// Runs the operations. While there are any, only its thread accesses the
+    /// fields below.
     scheduler: *Scheduler,
     waiter: ?*Scheduler.Fiber = null,
+    /// Of a task on another worker that waits for `in_flight` to become zero.
+    remote_waiter: ?*Scheduler.Join = null,
     in_flight: usize = 0,
     /// Completions not looked at yet.
     done: ?*Entry = null,
@@ -38,7 +43,7 @@ const State = struct {
         const state = try rt.gpa.create(State);
         errdefer rt.gpa.destroy(state);
         state.* = .{
-            .scheduler = &rt.scheduler,
+            .scheduler = rt.current(),
             .entries = try rt.gpa.alloc(Entry, batch.storage.len),
         };
         batch.userdata = state;
@@ -83,6 +88,10 @@ const Entry = struct {
         if (state.done_tail) |tail| tail.next_done = entry else state.done = entry;
         state.done_tail = entry;
         if (state.waiter) |fiber| state.scheduler.wake(fiber);
+        if (state.in_flight == 0) if (state.remote_waiter) |j| {
+            state.remote_waiter = null;
+            j.deliver();
+        };
     }
 
     fn submit(entry: *Entry, sqe: *const linux.io_uring_sqe) void {
@@ -94,19 +103,24 @@ const Entry = struct {
     }
 
     fn spawn(entry: *Entry) error{OutOfMemory}!void {
-        entry.task = try entry.state.scheduler.spawn(
+        const s = entry.state.scheduler;
+        // `finished` must be called on this thread.
+        const task = try s.create(
+            s,
             .{ .future = runTask },
             std.mem.asBytes(&entry),
             .of(*Entry),
             0,
             .@"1",
         );
+        entry.task = task;
+        s.launch(task);
         entry.state.in_flight += 1;
     }
 
     fn runTask(context: *const anyopaque, _: *anyopaque) void {
         const entry: *Entry = @as(*const *Entry, @ptrCast(@alignCast(context))).*;
-        const rt: *Runtime = @alignCast(@fieldParentPtr("scheduler", entry.state.scheduler));
+        const rt = entry.state.scheduler.runtime;
         entry.task_result = rt.io().operate(entry.request.operation) catch |err| switch (err) {
             error.Canceled => null,
         };
@@ -121,7 +135,7 @@ const Entry = struct {
     /// Null if there is no result yet.
     fn takeResult(entry: *Entry) ?Io.Operation.Result {
         if (entry.task) |task| {
-            entry.state.scheduler.join(task, &.{});
+            entry.state.scheduler.runtime.current().join(task, &.{});
             return entry.task_result;
         }
         const raw = entry.op.result;
@@ -206,7 +220,7 @@ fn start(rt: *Runtime, batch: *Io.Batch) error{OutOfMemory}!void {
         if (operation == .device_io_control) {
             entry.spawn() catch |err| {
                 pushSubmitted(batch, index, operation);
-                withdraw(&rt.scheduler, batch, .requeue);
+                withdraw(rt.current(), batch, .requeue);
                 State.trim(rt, batch);
                 return err;
             };
@@ -260,21 +274,55 @@ fn collect(batch: *Io.Batch, withdrawn: Withdrawn) void {
     }
 }
 
-/// Takes every pending operation back from the kernel.
-fn withdraw(s: *Scheduler, batch: *Io.Batch, withdrawn: Withdrawn) void {
-    const state = State.find(batch) orelse return;
+fn cancelPending(state: *State, batch: *Io.Batch) void {
     var index = batch.pending.head;
     while (index != .none) : (index = batch.storage[index.toIndex()].pending.node.next)
         state.entries[index.toIndex()].cancel();
-    state.waiter = s.current;
-    while (state.in_flight != 0) s.park();
-    state.waiter = null;
+}
+
+/// Takes back the operations of another worker. It needs no memory, so that
+/// `cancel` cannot fail.
+const Remote = struct {
+    message: Mailbox.Message = .{ .run = receive },
+    batch: *Io.Batch,
+    join: Scheduler.Join,
+
+    fn receive(message: *Mailbox.Message, _: *Scheduler) void {
+        const r: *Remote = @fieldParentPtr("message", message);
+        const state = State.find(r.batch).?;
+        cancelPending(state, r.batch);
+        if (state.in_flight == 0) r.join.deliver() else state.remote_waiter = &r.join;
+    }
+};
+
+/// A batch may be passed on to a task on another worker. Its operations move
+/// along.
+fn adopt(rt: *Runtime, batch: *Io.Batch) void {
+    const state = State.find(batch) orelse return;
+    if (state.scheduler == rt.current()) return;
+    withdraw(rt.current(), batch, .requeue);
+    State.trim(rt, batch);
+}
+
+/// Takes every pending operation back from the kernel.
+fn withdraw(s: *Scheduler, batch: *Io.Batch, withdrawn: Withdrawn) void {
+    const state = State.find(batch) orelse return;
+    if (state.scheduler == s) {
+        cancelPending(state, batch);
+        state.waiter = s.current;
+        while (state.in_flight != 0) s.park();
+        state.waiter = null;
+    } else {
+        var request: Remote = .{ .batch = batch, .join = .{ .fiber = s.current } };
+        state.scheduler.mailbox.post(&request.message);
+        request.join.wait(s);
+    }
     collect(batch, withdrawn);
     assert(batch.pending.head == .none);
 }
 
 fn wait(rt: *Runtime, batch: *Io.Batch, timeout: Io.Timeout) (Io.Cancelable || Io.Timeout.Error)!void {
-    const s = &rt.scheduler;
+    const s = rt.current();
     const self = s.current;
     defer State.trim(rt, batch);
     collect(batch, .resubmit);
@@ -315,17 +363,17 @@ fn wait(rt: *Runtime, batch: *Io.Batch, timeout: Io.Timeout) (Io.Cancelable || I
     }
 }
 
-const wrong_thread = "a batch with pending operations can only be used on the thread that started them";
+const wrong_thread = "a batch with pending operations can only be used on the threads of its runtime";
 
 /// Like `Scheduler.checkCancel`, but pending operations are withdrawn before an
 /// error is returned. If one of them turns out to be complete, its result goes
 /// first, and this returns true.
 fn checkCancel(rt: *Runtime, batch: *Io.Batch) Io.Cancelable!bool {
-    if (!rt.scheduler.current.shouldCancel()) return false;
-    withdraw(&rt.scheduler, batch, .requeue);
+    if (!rt.current().current.shouldCancel()) return false;
+    withdraw(rt.current(), batch, .requeue);
     State.trim(rt, batch);
     if (batch.completed.head != .none) return true;
-    try rt.scheduler.checkCancel();
+    try rt.current().checkCancel();
     unreachable;
 }
 
@@ -342,13 +390,14 @@ pub fn awaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!void {
         };
     }
     if (try checkCancel(rt, batch)) return;
+    adopt(rt, batch);
     // Allowed to run operations one by one, so do that with the first.
     start(rt, batch) catch return operateFirst(rt, batch);
     wait(rt, batch, .none) catch |err| switch (err) {
         error.Timeout => unreachable,
         error.Canceled => |e| return e,
     };
-    withdraw(&rt.scheduler, batch, .requeue);
+    withdraw(rt.current(), batch, .requeue);
     State.trim(rt, batch);
 }
 
@@ -363,6 +412,7 @@ pub fn awaitConcurrent(
         return foreign_batch.wait(rt, batch, timeout);
     }
     if (try checkCancel(rt, batch)) return;
+    adopt(rt, batch);
     start(rt, batch) catch return error.ConcurrencyUnavailable;
     return wait(rt, batch, timeout);
 }
@@ -373,7 +423,7 @@ pub fn cancel(userdata: ?*anyopaque, batch: *Io.Batch) void {
         if (batch.userdata != null) @panic(wrong_thread);
         return;
     }
-    withdraw(&rt.scheduler, batch, .drop);
+    withdraw(rt.current(), batch, .drop);
     State.trim(rt, batch);
 }
 

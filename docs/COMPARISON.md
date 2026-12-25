@@ -32,37 +32,39 @@ The three of lalinsky/zio, the same with one and with several executors:
 
 Thousands per second in ReleaseFast, higher is better. Median of three runs,
 each the median of seven rounds. "1" is a configuration with one scheduler
-thread, the only one this project has; "n" is one per processor, of which there
+thread, the default of this project; "n" is one per processor, of which there
 were 32.
 
-| | this project | lalinsky 1 | reactor 1 | lalinsky n | reactor n | Threaded |
-|---|---|---|---|---|---|---|
-| Spawn and await a task | 21040 | 4582 | 7350 | 545 | 7339 | 35 |
-| Tasks in groups of 1000 | 18821 | 9825 | 12202 | 378 | 2352 | 883 |
-| Switches between two tasks | 5472 | 2942 | 4719 | 2906 | 4773 | 116 |
-| TCP echo, 1 connection | 187 | 182 | 163 | 41 | 163 | 96 |
-| TCP echo, 64 connections | 223 | 223 | 186 | 562 | 1035 | 885 |
-| TCP echo, 512 connections | 197 | 178 | 161 | 1267 | 1294 | 1049 |
-| 4 KiB cached file reads, 1 task | 150 | 176 | 131 | 133 | 147 | 1928 |
-| 4 KiB cached file reads, 64 tasks | 724 | 1921 | 644 | 1851 | 668 | 8344 |
+| | this project 1 | lalinsky 1 | reactor 1 | this project n | lalinsky n | reactor n | Threaded |
+|---|---|---|---|---|---|---|---|
+| Spawn and await a task | 25633 | 5787 | 9555 | 19044 | 629 | 9773 | 309 |
+| Tasks in groups of 1000 | 18498 | 11836 | 15427 | 1500 | 709 | 2635 | 1670 |
+| Switches between two tasks | 7091 | 3691 | 6152 | 7172 | 3504 | 6204 | 334 |
+| TCP echo, 1 connection | 262 | 247 | 228 | 148 | 142 | 224 | 204 |
+| TCP echo, 64 connections | 310 | 328 | 271 | 1761 | 2394 | 2471 | 2489 |
+| TCP echo, 512 connections | 284 | 298 | 241 | 2284 | 3249 | 2636 | 2681 |
+| 4 KiB cached file reads, 1 task | 289 | 276 | 264 | 290 | 333 | 342 | 2430 |
+| 4 KiB cached file reads, 64 tasks | 1921 | 3995 | 1588 | 4850 | 5585 | 3491 | 22470 |
 
-The computer was busy with other work, which slows down runtimes with many
-threads the most, and differences below a third mean little. An echo is a message
-of 64 bytes there and back, with clients and server in the same runtime.
+The computer was busy with other work, so differences below a third mean little.
+An echo is a message of 64 bytes there and back, with clients and server in the
+same runtime.
 
 * Tasks are cheap to start, and switching between them is as fast as in reactor.
-* On one thread, network throughput is on a par with the others.
-* With many connections, runtimes that use all processors do three to seven
-  times as much. This project uses one.
+* Network throughput is on a par with the others on one thread, and near them on
+  all processors, where it is about eight times as high with 512 connections.
+* Several threads do not help with little to do: a single connection is slower,
+  since its two ends run on different threads, and starting many tiny tasks is
+  far slower, since each may wake up another thread.
 * Reads of cached files are fastest without a ring.
 
-An earlier run led to two changes here. Groups of 1000 tasks went from 107 to
-about 20000 by keeping 1024 stacks for reuse instead of 64, and switches from 662
-to about 5500 by keeping waiting tasks in a futex table in user space.
+Earlier runs led to changes here: 1024 stacks are kept for reuse instead of 64,
+waiting tasks are in a futex table in user space, and there can be several
+threads.
 
 ## Size
 
-Lines of Zig in `src`, with tests that are kept there: 3600 here, 36800 in
+Lines of Zig in `src`, with tests that are kept there: 4100 here, 36800 in
 reactor, 86400 in lalinsky/zio. Both of them support more systems and do more.
 
 ## Run it

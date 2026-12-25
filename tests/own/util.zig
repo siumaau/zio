@@ -68,3 +68,8 @@ pub const Pair = struct {
         std.debug.assert(linux.write(p.fds[1], bytes.ptr, bytes.len) == bytes.len);
     }
 };
+
+/// Tasks may run at the same time, depending on the options of the build.
+pub fn increment(counter: *u32) void {
+    _ = @atomicRmw(u32, counter, .Add, 1, .monotonic);
+}

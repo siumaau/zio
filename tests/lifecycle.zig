@@ -238,7 +238,7 @@ const Test = struct {
         const scheduler = &t.rt.scheduler;
         check(scheduler.ring.in_flight == 0, "operations left in the kernel", .{});
         check(scheduler.ring.stats.submitted_ops == scheduler.ring.stats.completed_ops, "counters", .{});
-        check(scheduler.stacks.live == 0, "stacks left in use", .{});
+        check(t.rt.live.load(.monotonic) == 0, "stacks left in use", .{});
         check(scheduler.ready.head == null, "tasks left", .{});
         t.counts[@backingInt(scenario)][@backingInt(path)][@backingInt(outcome)] += 1;
         t.late_cancels += @intFromBool(receiver.late_cancel);

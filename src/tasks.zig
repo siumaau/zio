@@ -1,9 +1,8 @@
 //! Slots for futures, groups and cancelation.
 //!
-//! Tasks belong to the owner thread. On other threads `async` runs its
-//! function at once and `concurrent` reports that it cannot, both of which the
-//! interface allows. Waiting for a task of the owner thread from another
-//! thread is a bug in the caller and panics.
+//! Tasks belong to the workers. On other threads `async` runs its function at
+//! once and `concurrent` reports that it cannot, both of which the interface
+//! allows. Waiting for a task there is a bug in the caller and panics.
 const std = @import("std");
 const Io = std.Io;
 const Alignment = std.mem.Alignment;
@@ -26,7 +25,7 @@ pub fn async(
         start(context.ptr, result.ptr);
         return null;
     }
-    const s = &rt.scheduler;
+    const s = rt.current();
     const task = s.spawn(
         .{ .future = start },
         context,
@@ -53,7 +52,7 @@ pub fn concurrent(
 ) Io.ConcurrentError!*Io.AnyFuture {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return error.ConcurrencyUnavailable;
-    const task = rt.scheduler.spawn(
+    const task = rt.current().spawn(
         .{ .future = start },
         context,
         context_alignment,
@@ -64,8 +63,8 @@ pub fn concurrent(
 }
 
 fn requireOwner(rt: *Runtime) *Scheduler {
-    if (!rt.isOwner()) @panic("a task can be awaited or canceled only on the thread of its runtime");
-    return &rt.scheduler;
+    if (!rt.isOwner()) @panic("a task can be awaited or canceled only on the threads of its runtime");
+    return rt.current();
 }
 
 pub fn await(userdata: ?*anyopaque, future: *Io.AnyFuture, result: []u8, _: Alignment) void {
@@ -89,13 +88,13 @@ pub fn groupAsync(
 ) void {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) {
-        // Only the owner thread puts members into groups. They could be
+        // Only workers put members into groups. They could be
         // canceled or awaited without regard to this one.
         if (group.token.load(.acquire) != null) @panic("a group with tasks was used on another thread");
         return start(context.ptr);
     }
     groupConcurrent(userdata, group, context, context_alignment, start) catch {
-        const s = &rt.scheduler;
+        const s = rt.current();
         var scope: Scheduler.Inline = undefined;
         scope.begin(s, group);
         defer scope.end(s);
@@ -112,10 +111,11 @@ pub fn groupConcurrent(
 ) Io.ConcurrentError!void {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return error.ConcurrencyUnavailable;
-    const task = rt.scheduler.spawn(.{ .group = start }, context, context_alignment, 0, .@"1") catch
+    const s = rt.current();
+    const task = s.create(s.place(), .{ .group = start }, context, context_alignment, 0, .@"1") catch
         return error.ConcurrencyUnavailable;
-    task.group = group;
-    Group.add(group, &task.member);
+    Group.addTask(rt, group, task);
+    s.launch(task);
 }
 
 pub fn groupAwait(userdata: ?*anyopaque, group: *Io.Group, _: *anyopaque) Io.Cancelable!void {
@@ -129,13 +129,13 @@ pub fn groupCancel(userdata: ?*anyopaque, group: *Io.Group, _: *anyopaque) void 
 pub fn recancel(userdata: ?*anyopaque) void {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return rt.blocking.vtable.recancel(rt.blocking.userdata);
-    rt.scheduler.recancel();
+    rt.current().recancel();
 }
 
 pub fn swapCancelProtection(userdata: ?*anyopaque, new: Io.CancelProtection) Io.CancelProtection {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return rt.blocking.vtable.swapCancelProtection(rt.blocking.userdata, new);
-    const protection = &rt.scheduler.current.cancel.protection;
+    const protection = &rt.current().current.cancel.protection;
     defer protection.* = new;
     return protection.*;
 }
@@ -143,12 +143,12 @@ pub fn swapCancelProtection(userdata: ?*anyopaque, new: Io.CancelProtection) Io.
 pub fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return rt.blocking.vtable.checkCancel(rt.blocking.userdata);
-    return rt.scheduler.checkCancel();
+    return rt.current().checkCancel();
 }
 
 /// Called while a panic is being handled: nothing may be canceled from now on.
 pub fn crashHandler(userdata: ?*anyopaque) void {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return rt.blocking.vtable.crashHandler(rt.blocking.userdata);
-    rt.scheduler.current.cancel.protection = .blocked;
+    rt.current().current.cancel.protection = .blocked;
 }

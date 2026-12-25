@@ -58,7 +58,7 @@ test "thousands of tasks" {
     const S = struct {
         fn f(n: *u32) Io.Cancelable!void {
             try util.sleepMs(io, 1);
-            n.* += 1;
+            util.increment(n);
         }
     };
     var n: u32 = 0;
@@ -165,7 +165,7 @@ test "canceling a group with a member that runs inline" {
             fn member(i: Io, started: *Io.Event, canceled: *u32) void {
                 started.set(i);
                 i.sleep(.fromSeconds(3600), .awake) catch {
-                    canceled.* += 1;
+                    util.increment(canceled);
                 };
             }
             fn adder(i: Io, group: *Io.Group, started: *Io.Event, canceled: *u32) !void {
@@ -240,12 +240,23 @@ test "any size of the queue" {
         const S = struct {
             var actual: usize = 0;
         };
-        try util.withRuntime(.{ .ring_entries = n }, struct {
-            fn f(rt: *zio.Runtime) !void {
-                try rt.io().sleep(.zero, .awake);
-                S.actual = rt.scheduler.ring.uring.sq.sqes.len;
-            }
-        }.f);
+        // The kernel limits the memory that all rings of a user take, and
+        // other tests run at the same time.
+        for (0..500) |_| {
+            util.withRuntime(.{ .ring_entries = n }, struct {
+                fn f(rt: *zio.Runtime) !void {
+                    try rt.io().sleep(.zero, .awake);
+                    S.actual = rt.scheduler.ring.uring.sq.sqes.len;
+                }
+            }.f) catch |err| switch (err) {
+                error.SystemResources => {
+                    try util.sleepMs(io, 10);
+                    continue;
+                },
+                else => |e| return e,
+            };
+            break;
+        }
         try expectEqual(expected, S.actual);
     }
 }
@@ -358,7 +369,7 @@ test "canceling a group whose members add members" {
     const S = struct {
         const Counts = struct { started: u32 = 0, canceled: u32 = 0, finished: u32 = 0 };
         fn member(group: *Io.Group, counts: *Counts, depth: u32) void {
-            counts.started += 1;
+            util.increment(&counts.started);
             const old = io.swapCancelProtection(.blocked);
             util.sleepMs(io, 1) catch unreachable;
             if (depth != 0) for (0..2) |_| {
@@ -366,9 +377,9 @@ test "canceling a group whose members add members" {
             };
             _ = io.swapCancelProtection(old);
             util.sleepMs(io, 60_000) catch {
-                counts.canceled += 1;
+                util.increment(&counts.canceled);
             };
-            counts.finished += 1;
+            util.increment(&counts.finished);
         }
     };
     var counts: S.Counts = .{};
@@ -390,7 +401,7 @@ test "canceling a task that waits for a group" {
     const S = struct {
         fn member(canceled: *u32) void {
             util.sleepMs(io, 60_000) catch {
-                canceled.* += 1;
+                util.increment(canceled);
             };
         }
         fn f(started: *Io.Event, canceled: *u32) !void {
@@ -461,7 +472,7 @@ test "futex wake counts" {
     const S = struct {
         fn wait(word: *u32, woken: *u32) Io.Cancelable!void {
             try io.futexWait(u32, word, 0);
-            woken.* += 1;
+            util.increment(woken);
         }
     };
     var word: u32 = 0;
@@ -481,12 +492,14 @@ test "futex wake counts" {
 fn returnAtOnce() void {}
 
 test "waking tasks without a system call" {
+    // It is only so within a thread.
+    if (backend.workers != 1) return error.SkipZigTest;
     const S = struct {
         fn wait(word: *u32) void {
             io.futexWaitUncancelable(u32, word, 0);
         }
     };
-    const stats = &@import("backend").runtime.scheduler.ring.stats;
+    const stats = &backend.runtime.scheduler.ring.stats;
     var word: u32 = 0;
     // The first wait starts to listen for other threads.
     var future = try io.concurrent(S.wait, .{&word});
@@ -509,7 +522,7 @@ test "a wake is not lost to a canceled task" {
     const S = struct {
         fn wait(word: *u32, woken: *u32) Io.Cancelable!void {
             try io.futexWait(u32, word, 0);
-            woken.* += 1;
+            util.increment(woken);
         }
     };
     var word: u32 = 0;
@@ -587,7 +600,7 @@ test "listening for other threads after a completion was reaped early" {
             io.futexWake(u32, word, 1);
         }
     };
-    const scheduler = &@import("backend").runtime.scheduler;
+    const scheduler = &backend.runtime.scheduler;
     // Someone has to be waiting for the runtime to listen.
     var other: u32 = 0;
     var future = try io.concurrent(S.wait, .{&other});
@@ -606,6 +619,8 @@ test "listening for other threads after a completion was reaped early" {
 }
 
 test "a wake is for one address only" {
+    // Relies on the order in which tasks run.
+    if (backend.workers != 1) return error.SkipZigTest;
     // Far more than there are buckets in the table
     const n = 2000;
     const S = struct {

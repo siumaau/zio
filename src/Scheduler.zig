@@ -1,14 +1,15 @@
-//! Cooperative scheduler: one thread, one ring, any number of fibers.
+//! Cooperative scheduler: one thread, one ring, any number of fibers. A runtime
+//! has one for each of its workers.
 //!
 //! There is no idle loop of its own. A fiber that has nothing to do runs the
 //! event loop on its own stack until some fiber is ready, then switches to it.
 //!
 //! Invariants:
-//! 1. Only the owner thread touches the ring, the ready queue and task
+//! 1. Only the thread of the scheduler touches the ring, the ready queue and task
 //!    records. Other threads post messages to the `Mailbox`.
 //! 2. A fiber is in exactly one `State`, and in the ready queue at most once.
 //! 3. A parked fiber checks its own condition in a loop. Wakes may be
-//!    spurious; none is lost, because `wake` is called on the owner thread
+//!    spurious; none is lost, because `wake` is called on this thread
 //!    after the condition has become true.
 //! 4. Memory and descriptors lent to the kernel stay valid until the
 //!    completion of that very operation is reaped. An `Op` on a fiber's stack
@@ -20,9 +21,15 @@
 //! 7. A cancel request is delivered once, until `recancel`, and never while
 //!    the task is protected.
 //! 8. Linked entries enter the kernel in one submit.
-//! 9. The thread blocks only when no fiber is ready, and submits first.
+//! 9. The thread waits for events only when no fiber is ready, and submits
+//!    first. The locks it may block on are held briefly, and never while
+//!    waiting for anything.
 //! 10. A stack is released only while running on another one.
 //! 11. Every task that was spawned runs, even if it was canceled before.
+//! 12. A fiber stays on its thread, and from the start of the task to its end,
+//!    only this one accesses it. Exceptions are `Task.awaiter`, which is atomic,
+//!    and what `runtime.groupLock` protects. Before the start, the task belongs to
+//!    its creator, and after `publishEnd` to its awaiter.
 const Scheduler = @This();
 
 const std = @import("std");
@@ -32,13 +39,19 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 
 const Context = @import("context.zig").Context;
+const Runtime = @import("Runtime.zig");
 const Mailbox = @import("Mailbox.zig");
 const Ring = @import("Ring.zig");
 const StackPool = @import("StackPool.zig");
 
+runtime: *Runtime,
 ring: Ring,
 stacks: StackPool,
-max_tasks: usize,
+/// Tasks placed here that have not ended. For `place`, so only with several
+/// workers.
+load: std.atomic.Value(usize) = .init(0),
+/// Which worker to look at next. For `place`.
+next_place: usize,
 main: Fiber,
 current: *Fiber,
 /// Runs the event loop when a task has ended and no other fiber is ready.
@@ -57,24 +70,26 @@ switches: u32 = 0,
 const poll_interval = 61;
 
 /// The scheduler running on this thread. Fibers never move between threads.
-threadlocal var active: ?*Scheduler = null;
+pub threadlocal var active: ?*Scheduler = null;
 
 pub const Options = struct {
     stack_size: usize,
     cached_stacks: usize,
-    max_tasks: usize,
     ring_entries: u16,
 };
 
-/// The calling thread becomes the owner, and its stack the main fiber.
-pub fn init(s: *Scheduler, options: Options) Ring.InitError!void {
+/// The calling thread becomes that of the scheduler, and its stack the main
+/// fiber.
+pub fn init(s: *Scheduler, rt: *Runtime, options: Options) Ring.InitError!void {
     if (active != null) @panic("this thread has a runtime already");
     const idle_stack = StackPool.map(idle_stack_size) catch return error.SystemResources;
     errdefer StackPool.unmap(idle_stack);
     s.* = .{
+        .runtime = rt,
+        // Different for each worker
+        .next_place = @intFromPtr(s) / @sizeOf(Scheduler),
         .ring = try .init(options.ring_entries),
         .stacks = .init(options.stack_size, options.cached_stacks),
-        .max_tasks = options.max_tasks,
         .main = .{ .home = s, .state = .running, .cancel = &s.main.own_cancel },
         .current = &s.main,
         .idle = .{
@@ -84,13 +99,18 @@ pub fn init(s: *Scheduler, options: Options) Ring.InitError!void {
         },
         .idle_stack = idle_stack,
     };
+    s.stacks.spare = &rt.spare_stacks;
     active = s;
 }
 
-pub fn deinit(s: *Scheduler) void {
+pub fn checkDeinit(s: *Scheduler) void {
     if (active != s) @panic("a runtime must be deinitialized on its own thread");
     if (s.current != &s.main) @panic("a runtime must not be deinitialized by one of its tasks");
-    if (s.stacks.live != 0) @panic("tasks were neither awaited nor canceled");
+}
+
+/// All tasks must have ended.
+pub fn deinit(s: *Scheduler) void {
+    s.checkDeinit();
     s.mailbox.drain(s);
     s.mailbox.deinit(&s.ring);
     s.stacks.deinit();
@@ -197,8 +217,14 @@ fn switchFrom(s: *Scheduler, self: *Fiber) void {
 fn afterSwitch(s: *Scheduler) void {
     const task = s.ended orelse return;
     s.ended = null;
-    // Nobody else refers to a group task.
-    if (task.group != null) s.stacks.release(task.stack) else task.publishEnd();
+    s.addLoad(-1);
+    const group = task.group orelse return task.publishEnd();
+    // Whoever waits for the group may go on to `Runtime.deinit`, so everything
+    // but the stack, which stays here, has to be settled before.
+    const stack = task.stack;
+    _ = s.addLive(-1);
+    Group.remove(s, group, &task.member);
+    s.stacks.release(stack);
 }
 
 fn nextReady(s: *Scheduler) *Fiber {
@@ -234,6 +260,9 @@ fn runIdle(argument: *anyopaque) callconv(.c) noreturn {
 /// Returns `error.Canceled` if a request is to be delivered now, and marks it
 /// as delivered.
 pub fn checkCancel(s: *Scheduler) Io.Cancelable!void {
+    // A task that only computes calls nothing else. The request may come from
+    // another thread, which waits for an answer.
+    s.mailbox.drain(s);
     const self = s.current;
     if (!self.shouldCancel()) return;
     self.cancel.delivered = true;
@@ -246,9 +275,24 @@ pub fn recancel(s: *Scheduler) void {
     self.cancel.delivered = false;
 }
 
-/// Cancels the task that `f` was made for.
+/// Cancels the task that `f` was made for. The caller is the only one who can
+/// release it. It may belong to another thread.
 pub fn requestCancel(s: *Scheduler, f: *Fiber) void {
-    s.requestCancelOf(f, &f.own_cancel);
+    if (f.home == s) return s.requestCancelOf(f, &f.own_cancel);
+    const Request = struct {
+        message: Mailbox.Message = .{ .run = receive },
+        target: *Fiber,
+        join: Join,
+
+        fn receive(message: *Mailbox.Message, home: *Scheduler) void {
+            const r: *@This() = @fieldParentPtr("message", message);
+            home.requestCancelOf(r.target, &r.target.own_cancel);
+            r.join.deliver();
+        }
+    };
+    var request: Request = .{ .target = f, .join = .{ .fiber = s.current } };
+    f.home.mailbox.post(&request.message);
+    request.join.wait(s);
 }
 
 /// Cancels one of the tasks that run on `f`, and with it those it runs inline,
@@ -340,30 +384,43 @@ pub const Task = struct {
     start: Start,
     context: [*]const u8,
     result: []u8,
-    /// Who waits for this future, or `ended`.
+    /// Who waits for this future, or `finished`.
     awaiter: std.atomic.Value(?*Join) = .init(null),
     /// Null for a future.
     group: ?*Io.Group = null,
-    member: Group.Member,
+    /// Only with a group.
+    member: Group.Member = undefined,
+    /// Only for a task that is placed on another worker.
+    start_message: Mailbox.Message = undefined,
+
+    fn receiveStart(message: *Mailbox.Message, s: *Scheduler) void {
+        const task: *Task = @alignCast(@fieldParentPtr("start_message", message));
+        s.wake(&task.fiber);
+    }
 
     /// Marks a future whose stack is not in use anymore.
-    const ended: *Join = @ptrFromInt(@alignOf(Join));
+    const finished: *Join = @ptrFromInt(@alignOf(Join));
 
     /// The task may be gone right after the exchange.
     fn publishEnd(task: *Task) void {
-        if (task.awaiter.swap(ended, .acq_rel)) |awaiter| awaiter.deliver();
+        if (task.awaiter.swap(finished, .acq_rel)) |awaiter| awaiter.deliver();
     }
 };
 
 /// On the stack of a fiber that waits for the end of something. The fiber does
 /// not go on before `done`, so whoever delivers it can still use it.
-const Join = struct {
+pub const Join = struct {
     fiber: *Fiber,
     /// For the thread of the fiber only.
     done: bool = false,
     message: Mailbox.Message = .{ .run = receive },
 
-    fn deliver(j: *Join) void {
+    pub fn wait(j: *Join, s: *Scheduler) void {
+        while (!j.done) s.park();
+    }
+
+    /// From any thread. It must not be touched afterwards.
+    pub fn deliver(j: *Join) void {
         const home = j.fiber.home;
         if (home.isCurrent()) receive(&j.message, home) else home.mailbox.post(&j.message);
     }
@@ -375,6 +432,45 @@ const Join = struct {
     }
 };
 
+fn addLoad(s: *Scheduler, n: isize) void {
+    if (s.runtime.isParallel()) _ = s.load.fetchAdd(@bitCast(n), .monotonic);
+}
+
+/// Returns the new value.
+fn addLive(s: *Scheduler, n: isize) usize {
+    const live = &s.runtime.live;
+    const operand: usize = @bitCast(n);
+    if (s.runtime.isParallel()) return live.fetchAdd(operand, .acq_rel) +% operand;
+    // Atomic operations are slow, so do without if there are no other threads.
+    const new = live.load(.monotonic) +% operand;
+    live.store(new, .monotonic);
+    return new;
+}
+
+/// Chooses the worker for a new task.
+pub fn place(s: *Scheduler) *Scheduler {
+    const rt = s.runtime;
+    if (!rt.isParallel()) return s;
+    const n = rt.workers.len + 1;
+    s.next_place +%= 1;
+    const other = rt.schedulerAt(s.next_place % n);
+    switch (rt.placement) {
+        .scattered => {
+            if (other != s) return other;
+            s.next_place +%= 1;
+            return rt.schedulerAt(s.next_place % n);
+        },
+        .balanced => {
+            // Starting a task elsewhere costs more than a small one takes. So do
+            // it only if the other one is idle while this one is not, or if this
+            // one has clearly more tasks, as after accepting many connections.
+            if (s.hasReady() and other.mailbox.asleep.load(.monotonic)) return other;
+            if (other.load.load(.monotonic) + 8 < s.load.load(.monotonic)) return other;
+            return s;
+        },
+    }
+}
+
 /// Creates a task and makes it ready. Fails without side effects when there is
 /// no room for it.
 pub fn spawn(
@@ -385,7 +481,32 @@ pub fn spawn(
     result_len: usize,
     result_alignment: Alignment,
 ) error{OutOfMemory}!*Task {
-    if (s.stacks.live >= s.max_tasks) return error.OutOfMemory;
+    const task = try s.create(s.place(), start, context, context_alignment, result_len, result_alignment);
+    s.launch(task);
+    return task;
+}
+
+/// Makes a task that was created ready. Unless the caller has to await it, it
+/// may be gone afterwards.
+pub fn launch(s: *Scheduler, task: *Task) void {
+    const home = task.fiber.home;
+    if (home == s) return s.wake(&task.fiber);
+    task.start_message = .{ .run = Task.receiveStart };
+    home.mailbox.post(&task.start_message);
+}
+
+/// The caller has to `launch` it.
+pub fn create(
+    s: *Scheduler,
+    home: *Scheduler,
+    start: Start,
+    context: []const u8,
+    context_alignment: Alignment,
+    result_len: usize,
+    result_alignment: Alignment,
+) error{OutOfMemory}!*Task {
+    errdefer _ = s.addLive(-1);
+    if (s.addLive(1) > s.runtime.max_tasks) return error.OutOfMemory;
     const stack = try s.stacks.acquire();
     errdefer s.stacks.release(stack);
 
@@ -402,14 +523,13 @@ pub fn spawn(
     @memcpy(context_copy, context);
     const task: *Task = @ptrFromInt(task_address);
     task.* = .{
-        .fiber = .{ .home = s, .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
-        .member = .{ .fiber = &task.fiber, .cancel = &task.fiber.own_cancel },
+        .fiber = .{ .home = home, .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
         .stack = stack,
         .start = start,
         .context = context_copy,
         .result = @as([*]u8, @ptrFromInt(result_address))[0..result_len],
     };
-    s.wake(&task.fiber);
+    home.addLoad(1);
     return task;
 }
 
@@ -423,15 +543,14 @@ fn run(argument: *anyopaque) callconv(.c) noreturn {
     }
     assert(task.fiber.waiting == .nothing and task.fiber.cancel == &task.fiber.own_cancel);
     task.fiber.state = .finished;
-    if (task.group) |group| {
-        Group.remove(s, group, &task.member);
-        s.ended = task;
-    } else if (task.awaiter.load(.acquire)) |awaiter| {
-        // It releases the stack. On this thread it cannot run before the switch.
-        if (awaiter.fiber.home == s) awaiter.deliver() else s.ended = task;
-    } else {
-        s.ended = task;
-    }
+    // Others learn of the end when the stack is not in use anymore.
+    s.ended = task;
+    if (task.group == null) if (task.awaiter.load(.acquire)) |awaiter| if (awaiter.fiber.home == s) {
+        // It cannot run before the switch, so save the detour through `idle`.
+        s.ended = null;
+        s.addLoad(-1);
+        awaiter.deliver();
+    };
     // Not `nextReady`: it may block, and nobody would learn of the end.
     const next = next: {
         if (s.switches < poll_interval) if (s.ready.pop()) |f| {
@@ -450,11 +569,12 @@ fn run(argument: *anyopaque) callconv(.c) noreturn {
 pub fn join(s: *Scheduler, task: *Task, result: []u8) void {
     var j: Join = .{ .fiber = s.current };
     if (task.awaiter.cmpxchgStrong(null, &j, .acq_rel, .acquire)) |other| {
-        assert(other == Task.ended); // only one task may wait for a future
-    } else while (!j.done) s.park();
+        assert(other == Task.finished); // only one task may wait for a future
+    } else j.wait(s);
     assert(result.len == task.result.len);
     @memcpy(result, task.result);
     s.stacks.release(task.stack);
+    _ = s.addLive(-1);
 }
 
 /// Runs a task to completion on the current fiber, because there was no room
@@ -476,7 +596,7 @@ pub const Inline = struct {
         };
         self.cancel = &scope.cancel;
         // Others may cancel the group or wait for it meanwhile.
-        if (group) |g| Group.add(g, &scope.member);
+        if (group) |g| Group.add(s.runtime, g, &scope.member);
     }
 
     pub fn end(scope: *Inline, s: *Scheduler) void {
@@ -491,11 +611,11 @@ pub const Group = struct {
     const State = packed struct(usize) {
         canceled: bool = false,
         _: u2 = 0,
-        /// Address of the waiting fiber divided by 8.
+        /// Address of the `Join` of the waiting fiber divided by 8.
         awaiter: @Int(.unsigned, @bitSizeOf(usize) - 3) = 0,
     };
     comptime {
-        assert(@alignOf(Fiber) >= 8);
+        assert(@alignOf(Join) >= 8);
     }
 
     fn state(group: *Io.Group) *State {
@@ -509,14 +629,43 @@ pub const Group = struct {
         cancel: *Fiber.Cancel,
         previous: ?*Member = null,
         next: ?*Member = null,
+        cancel_message: Mailbox.Message = .{ .run = receiveCancel },
+        /// `cancel_message` was posted. Protected by the lock.
+        posted: bool = false,
+        /// It has arrived. For the thread of the fiber.
+        arrived: bool = false,
+
+        fn receiveCancel(message: *Mailbox.Message, s: *Scheduler) void {
+            const member: *Member = @fieldParentPtr("cancel_message", message);
+            member.arrived = true;
+            s.requestCancelOf(member.fiber, member.cancel);
+        }
     };
+
+    fn lock(rt: *Runtime, group: *Io.Group) void {
+        if (rt.isParallel()) rt.groupLock(group).lockUncancelable(rt.blocking);
+    }
+
+    /// The group may be gone already.
+    fn unlock(rt: *Runtime, group: *Io.Group) void {
+        if (rt.isParallel()) rt.groupLock(group).unlock(rt.blocking);
+    }
 
     fn first(group: *Io.Group) ?*Member {
         return @ptrCast(@alignCast(group.token.load(.monotonic)));
     }
 
+    /// Before the task is launched.
+    pub fn addTask(rt: *Runtime, group: *Io.Group, task: *Task) void {
+        task.group = group;
+        task.member = .{ .fiber = &task.fiber, .cancel = &task.fiber.own_cancel };
+        add(rt, group, &task.member);
+    }
+
     /// `member` is about to start.
-    pub fn add(group: *Io.Group, member: *Member) void {
+    fn add(rt: *Runtime, group: *Io.Group, member: *Member) void {
+        lock(rt, group);
+        defer unlock(rt, group);
         member.next = first(group);
         if (member.next) |next| next.previous = member;
         group.token.store(member, .release);
@@ -524,23 +673,52 @@ pub const Group = struct {
         if (state(group).canceled) member.cancel.requested = true;
     }
 
+    /// On the thread of the member, which has ended. `member` may be released
+    /// afterwards.
     fn remove(s: *Scheduler, group: *Io.Group, member: *Member) void {
+        const rt = s.runtime;
+        lock(rt, group);
+        if (member.posted and !member.arrived) {
+            // The message is part of the member. It is in the mailbox of this
+            // thread, and there will not be another one.
+            unlock(rt, group);
+            s.mailbox.drain(s);
+            assert(member.arrived);
+            lock(rt, group);
+        }
         if (member.next) |next| next.previous = member.previous;
         if (member.previous) |previous| {
             previous.next = member.next;
+        } else if (member.next) |next| {
+            group.token.store(next, .release);
+        } else {
+            const awaiter: ?*Join = @ptrFromInt(@as(usize, state(group).awaiter) << 3);
+            group.state = 0;
+            // The last access: `Io.Group.await` returns when it sees this.
+            group.token.store(null, .release);
+            unlock(rt, group);
+            if (awaiter) |j| j.deliver();
             return;
         }
-        group.token.store(member.next, .release);
-        if (member.next != null) return;
-        const awaiter: ?*Fiber = @ptrFromInt(@as(usize, state(group).awaiter) << 3);
-        if (awaiter) |f| s.wake(f);
+        unlock(rt, group);
     }
 
     fn cancelMembers(s: *Scheduler, group: *Io.Group) void {
-        if (state(group).canceled) return;
+        const rt = s.runtime;
+        lock(rt, group);
+        defer unlock(rt, group);
+        // Without members there is nobody to reset the state.
+        if (first(group) == null or state(group).canceled) return;
         state(group).canceled = true;
         var next = first(group);
-        while (next) |member| : (next = member.next) s.requestCancelOf(member.fiber, member.cancel);
+        while (next) |member| : (next = member.next) {
+            if (rt.isParallel()) {
+                // Not a call, even if it is on this thread: it may cancel
+                // another group, whose lock must not be taken now.
+                member.posted = true;
+                member.fiber.home.mailbox.post(&member.cancel_message);
+            } else s.requestCancelOf(member.fiber, member.cancel);
+        }
     }
 
     const Interrupt = struct {
@@ -555,10 +733,17 @@ pub const Group = struct {
     };
 
     fn wait(s: *Scheduler, group: *Io.Group) void {
-        assert(state(group).awaiter == 0); // only one task may wait for a group
-        state(group).awaiter = @intCast(@intFromPtr(s.current) >> 3);
-        while (first(group) != null) s.park();
-        group.state = 0;
+        const rt = s.runtime;
+        var j: Join = .{ .fiber = s.current };
+        lock(rt, group);
+        const empty = first(group) == null;
+        if (!empty) {
+            assert(state(group).awaiter == 0); // only one task may wait for a group
+            state(group).awaiter = @intCast(@intFromPtr(&j) >> 3);
+        }
+        unlock(rt, group);
+        // Not until the group is empty: whoever empties it still needs `j`.
+        if (!empty) j.wait(s);
     }
 
     /// A cancel request for the caller is passed on to the members, and

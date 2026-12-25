@@ -21,7 +21,7 @@ goal is only to have a working runtime, use one of them instead.
 In: tasks, groups, cancellation, synchronization, timers, batches, files, TCP,
 UDP, Unix sockets with descriptor passing, and name resolution.
 
-Out: epoll and other platforms, multiple workers, work stealing, any public API
+Out: epoll and other platforms, work stealing, any public API
 beyond `std.Io`, our own DNS resolver, and performance promises.
 
 ## Architecture
@@ -29,7 +29,10 @@ beyond `std.Io`, our own DNS resolver, and performance promises.
 | Topic | Decision |
 |---|---|
 | Base | New code. `Io/Uring.zig` is a reference only: it does not compile in 0.17.1 (`Io/Uring.zig:2405`, `:2528`) and its TCP slots are stubs. |
-| Scheduler | One thread, one ring, cooperative stackful fibers. Own context switch, because that of `std.Io.fiber` in 0.17.1 loses registers in optimized builds (ziglang/zig#37728 on Codeberg). |
+| Scheduler | One thread, one ring, cooperative stackful fibers, for each worker. Own context switch, because that of `std.Io.fiber` in 0.17.1 loses registers in optimized builds (ziglang/zig#37728 on Codeberg). |
+| Workers | One by default, because programs may rely on tasks that run one at a time. A fiber never moves to another thread: compilers may keep the address of a thread-local variable across a switch, and operations belong to a ring. So only the thread of a fiber touches it, and others send messages to its scheduler, for which they need a system call only while that is asleep. |
+| Placement | On the worker that starts the task, unless that has something ready and another one is asleep, or it has 8 tasks more than another one. Nothing is rebalanced or stolen. |
+| End of a task | Announced by the next fiber, when the stack is not in use anymore, since the awaiter may run on another thread and release it. |
 | Caller | The thread that calls `init` becomes the main fiber, as in `Io/Uring.zig`. |
 | Foreign threads | Everything but tasks works from any thread. Futexes work across threads; other calls are passed to an embedded `Io.Threaded`, except batches and connecting with a timeout, which it does not implement correctly. `async` runs eagerly, `concurrent` is unavailable, and awaiting a task or a group, adding to a group with tasks, or using a batch with pending operations of the owner thread panics. |
 | Stacks | Configurable, default 16 MiB of reserved address space, committed on demand, with a guard region of 1 MiB, a pool and a cap on live stacks. Overflow is fatal, unless a function in a build without stack probes has a frame larger than the guard. |
@@ -101,8 +104,8 @@ Alongside M1, without blocking it: run the same suite against lalinsky/zio and
 reactor in a sandbox. The results show where a new runtime adds value. See
 [COMPARISON.md](COMPARISON.md).
 
-After 0.1: several workers with pinned fibers, an
-epoll fallback.
+Several workers were added after M6. After 0.1: stealing tasks that have not
+started, an epoll fallback.
 
 ## Risks
 

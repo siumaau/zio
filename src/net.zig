@@ -21,7 +21,7 @@ pub fn accept(
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner())
         return rt.blocking.vtable.netAccept(rt.blocking.userdata, listener, options);
-    const s = &rt.scheduler;
+    const s = rt.current();
     while (true) {
         try s.checkCancel();
         var address: Threaded.PosixAddress = undefined;
@@ -81,7 +81,7 @@ fn connectSocket(
     address_len: linux.socklen_t,
     deadline: ?*const Ring.Deadline,
 ) (Io.Cancelable || Io.Timeout.Error)!linux.E {
-    const s = &rt.scheduler;
+    const s = rt.current();
     while (true) {
         try s.checkCancel();
         var sqe: linux.io_uring_sqe = undefined;
@@ -200,7 +200,7 @@ pub fn connectUnix(
 ) net.UnixAddress.ConnectError!net.Socket.Handle {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return rt.blocking.vtable.netConnectUnix(rt.blocking.userdata, address);
-    try rt.scheduler.checkCancel();
+    try rt.current().checkCancel();
     const socket = openSocket(linux.AF.UNIX, linux.SOCK.STREAM, 0) catch |err| return switch (err) {
         error.ProtocolUnsupportedByAddressFamily => error.AddressFamilyUnsupported,
         else => |e| e,
@@ -262,7 +262,7 @@ pub fn lookup(
     const rt: *Runtime = .from(userdata);
     const args = .{ rt, host_name, resolved, options };
     if (!rt.isOwner()) return @call(.auto, lookupBlocking, args);
-    rt.scheduler.checkCancel() catch |err| {
+    rt.current().checkCancel() catch |err| {
         resolved.close(rt.io());
         return err;
     };

@@ -13,7 +13,8 @@ const implementation = switch (options.backend) {
         var runtime: zio.Runtime = undefined;
 
         fn setUp(gpa: Allocator, environ: std.process.Environ) !Io {
-            try runtime.init(gpa, .{ .environ = environ });
+            const workers = if (options.single) 1 else try std.Thread.getCpuCount();
+            try runtime.init(gpa, .{ .environ = environ, .workers = workers });
             return runtime.io();
         }
 

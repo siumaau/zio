@@ -5,7 +5,8 @@
 //!
 //! A test that is missing from the manifest or the program, or has another
 //! outcome, fails the run. `online` stands for a test that needs the Internet:
-//! it may pass or be skipped.
+//! it may pass or be skipped. With `--exceptions` instead of `--manifest`, tests
+//! that are not listed have to pass.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -103,6 +104,7 @@ fn parent(init: std.process.Init, args: []const [:0]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     var manifest_path: ?[]const u8 = null;
+    var complete = true;
     var filter: []const u8 = "";
     var repeat: usize = 1;
     // Temporary files go there. File systems behave differently in the ring.
@@ -112,6 +114,9 @@ fn parent(init: std.process.Init, args: []const [:0]const u8) !void {
     for (args[1..]) |arg| {
         if (std.mem.cutPrefix(u8, arg, "--manifest=")) |v| {
             manifest_path = v;
+        } else if (std.mem.cutPrefix(u8, arg, "--exceptions=")) |v| {
+            manifest_path = v;
+            complete = false;
         } else if (std.mem.cutPrefix(u8, arg, "--filter=")) |v| {
             filter = v;
         } else if (std.mem.cutPrefix(u8, arg, "--repeat=")) |v| {
@@ -150,6 +155,8 @@ fn parent(init: std.process.Init, args: []const [:0]const u8) !void {
             .pass
         else if (expected.fetchRemove(t.name)) |entry|
             entry.value
+        else if (!complete)
+            .pass
         else {
             std.debug.print("not in the manifest: {s}\n", .{t.name});
             problems += 1;

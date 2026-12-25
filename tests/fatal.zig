@@ -17,7 +17,7 @@ test "deinit on another thread, panics: must be deinitialized on its own thread"
     thread.join();
 }
 
-test "await on another thread, panics: only on the thread of its runtime" {
+test "await on another thread, panics: only on the threads of its runtime" {
     const S = struct {
         fn await(future: *Io.Future(void)) void {
             future.await(io);
@@ -65,7 +65,7 @@ fn startBatch(batch: *Io.Batch, buffers: *[2][1]u8) !void {
     try batch.awaitConcurrent(io, .none);
 }
 
-test "a batch goes to another thread, panics: only be used on the thread that started them" {
+test "a batch goes to another thread, panics: only be used on the threads of its runtime" {
     var buffers: [2][1]u8 = undefined;
     var storage: [2]Io.Operation.Storage = undefined;
     var batch: Io.Batch = .init(&storage);

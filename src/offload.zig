@@ -65,7 +65,7 @@ fn Slot(comptime name: []const u8, comptime mode: Mode, comptime R: type) type {
             const function = @field(rt.blocking.vtable, name);
             const all_args = .{rt.blocking.userdata} ++ args;
             if (!rt.isOwner()) return @call(.auto, function, all_args);
-            if (comptime canBeCanceled(R)) try rt.scheduler.checkCancel();
+            if (comptime canBeCanceled(R)) try rt.current().checkCancel();
             return switch (mode) {
                 .direct => @call(.auto, function, all_args),
                 .offloaded => run(rt, R, function, all_args),
@@ -108,7 +108,7 @@ pub fn run(rt: *Runtime, comptime R: type, function: anytype, args: anytype) R {
 
 /// Fails without calling `function`.
 pub fn tryRun(rt: *Runtime, comptime R: type, function: anytype, args: anytype) error{NoThread}!R {
-    const s = &rt.scheduler;
+    const s = rt.current();
     const Job = struct {
         call: Call,
         function: @TypeOf(function),

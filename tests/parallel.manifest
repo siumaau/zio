@@ -1,0 +1,4 @@
+# Tests in tests/own that need a single worker. All others have to pass with
+# several, too. See runner.zig for the format.
+skip own.core.test.waking tasks without a system call
+skip own.core.test.a wake is for one address only

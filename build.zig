@@ -15,6 +15,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const backend = b.option(Backend, "backend", "The Io to run test-upstream and test-own on") orelse .zio;
     const ring_entries = b.option(u16, "ring-entries", "Submission queue size in tests") orelse 256;
+    const workers = b.option(u16, "workers", "Number of threads that run tasks in tests") orelse 1;
+    const balanced = b.option(bool, "balanced", "Place tasks in tests as in programs, not always on another worker") orelse false;
     const verbose = b.option(bool, "verbose", "Print details in tests") orelse false;
 
     const zio = b.addModule("zio", .{
@@ -29,6 +31,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .ring_entries = ring_entries,
+        .workers = workers,
+        .balanced = balanced,
         .verbose = verbose,
     };
 
@@ -44,6 +48,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&upstream.step);
 
     const own = suite.run("own", backend, b.path("tests/own.zig"));
+    if (workers != 1) own.addPrefixedFileArg("--exceptions=", b.path("tests/parallel.manifest"));
     own.addPassthruArgs();
     b.step("test-own", "Run the tests of this project").dependOn(&own.step);
     test_step.dependOn(&own.step);
@@ -137,6 +142,8 @@ const Suite = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     ring_entries: u16,
+    workers: u16,
+    balanced: bool,
     verbose: bool,
 
     fn upstream(s: Suite, backend: Backend, manifest: []const u8) *std.Build.Step.Run {
@@ -166,6 +173,8 @@ const Suite = struct {
         const options = b.addOptions();
         options.addOption(Backend, "backend", backend);
         options.addOption(u16, "ring_entries", s.ring_entries);
+        options.addOption(u16, "workers", s.workers);
+        options.addOption(bool, "balanced", s.balanced);
         options.addOption(bool, "verbose", s.verbose);
         const backend_module = b.createModule(.{
             .root_source_file = b.path("tests/backend.zig"),

@@ -29,7 +29,8 @@ pub const Message = struct {
     run: *const fn (*Message, *Scheduler) void,
 };
 
-/// From any thread. The message must not be touched afterwards.
+/// From any thread. The message may be gone afterwards. The mailbox must stay
+/// until this returns, which can be after the message has arrived.
 pub fn post(mailbox: *Mailbox, message: *Message) void {
     var head = mailbox.head.load(.monotonic);
     while (true) {

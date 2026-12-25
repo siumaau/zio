@@ -6,4 +6,6 @@ test {
     _ = @import("own/sweep.zig");
     _ = @import("own/lalinsky.zig");
     _ = @import("own/offload.zig");
+    _ = @import("own/parallel.zig");
+    _ = @import("own/exhaustion.zig");
 }

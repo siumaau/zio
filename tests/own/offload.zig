@@ -105,7 +105,7 @@ test "many blocking calls" {
             try testing.expectEqualStrings(name, text);
             try dir.deleteFile(io, name);
             try expectError(error.FileNotFound, dir.access(io, name, .{}));
-            correct.* += 1;
+            util.increment(correct);
         }
         fn orFail(dir: Io.Dir, i: u32, correct: *u32) void {
             f(dir, i, correct) catch |err| std.debug.print("{t}\n", .{err});

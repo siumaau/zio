@@ -14,7 +14,7 @@ pub fn childWait(userdata: ?*anyopaque, child: *Child) Child.WaitError!Child.Ter
     const rt: *Runtime = .from(userdata);
     const blocking = rt.blocking;
     if (!rt.isOwner()) return blocking.vtable.childWait(blocking.userdata, child);
-    const s = &rt.scheduler;
+    const s = rt.current();
     while (true) {
         try s.checkCancel();
         var info: linux.siginfo_t = undefined;
@@ -29,11 +29,12 @@ pub fn childWait(userdata: ?*anyopaque, child: *Child) Child.WaitError!Child.Ter
     return blocking.vtable.childWait(blocking.userdata, child);
 }
 
-/// `Io.Threaded` lets the thread that holds the lock take it again. All tasks
-/// share one thread, so they are told apart here first.
+/// `Io.Threaded` lets the thread that holds the lock take it again. Tasks
+/// may share one, so they are told apart here first.
 pub const StderrLock = struct {
     mutex: Io.Mutex = .init,
-    owner: ?*anyopaque = null,
+    /// Changed by the holder only.
+    owner: std.atomic.Value(?*anyopaque) = .init(null),
     depth: usize = 0,
 };
 
@@ -45,10 +46,10 @@ pub fn lockStderr(userdata: ?*anyopaque, mode: ?Io.Terminal.Mode) Io.Cancelable!
     const blocking = rt.blocking;
     if (!rt.isOwner()) return blocking.vtable.lockStderr(blocking.userdata, mode);
     const lock = &rt.stderr;
-    const self = rt.scheduler.current;
-    if (lock.owner != @as(*anyopaque, self)) {
+    const self = rt.current().current;
+    if (lock.owner.load(.monotonic) != @as(*anyopaque, self)) {
         try lock.mutex.lock(rt.io());
-        lock.owner = self;
+        lock.owner.store(self, .monotonic);
     }
     errdefer release(rt);
     lock.depth += 1;
@@ -63,12 +64,12 @@ pub fn tryLockStderr(userdata: ?*anyopaque, mode: ?Io.Terminal.Mode) Io.Cancelab
     const rt: *Runtime = .from(userdata);
     const blocking = rt.blocking;
     if (!rt.isOwner()) return blocking.vtable.tryLockStderr(blocking.userdata, mode);
-    try rt.scheduler.checkCancel();
+    try rt.current().checkCancel();
     const lock = &rt.stderr;
-    const self = rt.scheduler.current;
-    if (lock.owner != @as(*anyopaque, self)) {
+    const self = rt.current().current;
+    if (lock.owner.load(.monotonic) != @as(*anyopaque, self)) {
         if (!lock.mutex.tryLock()) return null;
-        lock.owner = self;
+        lock.owner.store(self, .monotonic);
     }
     defer release(rt);
     const locked = try blocking.vtable.tryLockStderr(blocking.userdata, mode) orelse return null;
@@ -87,6 +88,6 @@ pub fn unlockStderr(userdata: ?*anyopaque) void {
 /// Lets go of the lock unless it is still held at an outer level.
 fn release(rt: *Runtime) void {
     if (rt.stderr.depth != 0) return;
-    rt.stderr.owner = null;
+    rt.stderr.owner.store(null, .monotonic);
     rt.stderr.mutex.unlock(rt.io());
 }

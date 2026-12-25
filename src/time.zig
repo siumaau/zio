@@ -48,7 +48,7 @@ fn now(rt: *Runtime, clock: Io.Clock) Io.Timestamp {
 pub fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return rt.blocking.vtable.sleep(rt.blocking.userdata, timeout);
-    const s = &rt.scheduler;
+    const s = rt.current();
     try s.checkCancel();
     // Interruptions must not start the full duration over.
     const target = timeout.toTimestamp(rt.blocking) orelse Io.Clock.Timestamp{
@@ -83,12 +83,12 @@ pub fn futexWait(
     timeout: Io.Timeout,
 ) Io.Cancelable!void {
     const rt: *Runtime = .from(userdata);
-    const s = &rt.scheduler;
     if (!rt.isOwner()) {
         rt.futex.enterKernel(ptr);
         defer rt.futex.leaveKernel(ptr);
         return rt.blocking.vtable.futexWait(rt.blocking.userdata, ptr, expected, timeout);
     }
+    const s = rt.current();
     try s.checkCancel();
     const deadline = deadlineFrom(rt, timeout) orelse {
         // A cancel request that came too late waits for the next cancelation
@@ -112,12 +112,12 @@ pub fn futexWait(
 
 pub fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
     const rt: *Runtime = .from(userdata);
-    const s = &rt.scheduler;
     if (!rt.isOwner()) {
         rt.futex.enterKernel(ptr);
         defer rt.futex.leaveKernel(ptr);
         return rt.blocking.vtable.futexWaitUncancelable(rt.blocking.userdata, ptr, expected);
     }
+    const s = rt.current();
     _ = rt.futex.wait(s, ptr, expected, .uncancelable);
 }
 

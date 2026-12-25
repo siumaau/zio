@@ -1,7 +1,7 @@
 # zio
 
 An event-driven implementation of `std.Io` for Zig 0.17.1 on Linux. Tasks are
-fibers on one thread, and waiting is done by io_uring. It has no dependencies
+fibers on one thread or, on request, on several, and waiting is done by io_uring. It has no dependencies
 and no API of its own: code written against `std.Io` runs on it unchanged, within the limits
 below.
 
@@ -37,15 +37,19 @@ pub fn main(init: std.process.Init) !void {
 
 ## What to know
 
-* The thread that calls `init` owns the runtime. All tasks run on it, one at a
-  time, and switch only inside calls to the `Io`. A long computation stalls the
-  others.
+* By default all tasks run on the thread that calls `init`, one at a time, and
+  switch only inside calls to the `Io`. A long computation stalls the others.
+* With `.workers = n` in the options, tasks run on n threads. Then they run at the
+  same time, and must protect what they share, for example with `Io.Mutex`. A
+  task stays on the thread on which it starts: usually that of the task that
+  started it, unless that one is busy and another one is not. There is no
+  balancing afterwards.
 * `runtime` must not move after `init`, and a thread can have one at a time.
 * Other threads may use the same `Io`: mutexes, events and queues work between
   them and tasks. There, `async` runs its function at once, and `concurrent`
   returns `error.ConcurrencyUnavailable`. Futures, groups with tasks, and
-  batches with pending operations belong to the runtime's thread if they were
-  started there. Using them on another one panics.
+  batches with pending operations belong to the threads of the runtime if they
+  were started there. Using them on another one panics.
 * Everyone who uses a mutex, event or queue must use it through the `Io` of the
   same runtime. Waking through another `Io`, or with the system call, does not
   reach the tasks. Other threads must be done with the `Io` before `deinit`.
@@ -78,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
 | `test-own` | Tests of this project, and 72 adapted from lalinsky/zio: threads, exhaustion, failing system calls, and canceling a program at each of its calls. |
 | `test-lifecycle` | Data, cancel requests and deadlines racing one another, with stacks and descriptors reused at once. `-Diterations`, `-Dentries`, `-Dseed` |
 | `test-fatal` | Mistakes that must stop the program. |
+| `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it. |
 | `test-harness` | Whether the above would notice: known good and known bad subjects. |
 
 Each test runs in a process of its own, which must not hang, leak memory or
