@@ -1,5 +1,5 @@
 //! Tests of schedulers and locks from the Go project (https://go.dev), adapted
-//! from src/runtime, src/sync and src/context of Go 1.27.5. They are
+//! from src/runtime, src/sync, src/context and src/net of Go 1.27.5. They are
 //! licensed under the BSD license:
 //!
 //! Copyright 2009 The Go Authors.
@@ -191,4 +191,191 @@ test "a cancelation that causes another one (TestInterlockedCancels)" {
         parent.cancel(io);
         try watcher.await(io);
     }
+}
+
+// Timeouts belong to an operation in Zig, not to a connection as in Go. So these
+// tests have in common with their originals what they are about.
+
+fn micros(n: i64) Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMicroseconds(n), .clock = .awake } };
+}
+
+test "reads with timeouts of any length (TestVariousDeadlines, TestReadTimeoutFluctuation)" {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const client = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var buffer: [8]u8 = undefined;
+    var vectors = [_][]u8{&buffer};
+    const read: Io.Operation = .{ .net_read = .{ .socket_handle = client.socket.handle, .data = &vectors } };
+    for ([_]i96{ -5_000_000_000, 0, 1, 2, 5, 50, 200, 750, 1_000, 5_000, 25_000, 250_000, 1_000_000, 5_000_000, 100_000_000 }) |ns| {
+        for (0..3) |_| {
+            const start = Io.Timestamp.now(io, .awake);
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(ns), .clock = .awake } };
+            try testing.expectError(error.Timeout, io.operateTimeout(read, timeout));
+            const elapsed = start.untilNow(io, .awake).toNanoseconds();
+            try expect(elapsed >= ns);
+            try expect(elapsed < 10_000_000_000);
+        }
+        // None of the reads that timed out takes what comes later.
+        var writer = peer.writer(io, &.{});
+        try writer.interface.writeAll("later");
+        const result = try (try io.operateTimeout(read, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } })).net_read;
+        try testing.expectEqualStrings("later", buffer[0..result.data_len]);
+    }
+}
+
+test "timeouts that race with reads and writes lose nothing (TestReadWriteDeadlineRace)" {
+    const S = struct {
+        const total = 2 << 20;
+
+        /// The value of a byte tells its position.
+        fn valueAt(i: usize) u8 {
+            return @truncate(i *% 0x9e37 >> 7);
+        }
+        fn write(file: Io.File, timeouts: *u32) !void {
+            var chunk: [2048]u8 = undefined;
+            var prng: std.Random.DefaultPrng = .init(1);
+            var position: usize = 0;
+            while (position < total) {
+                const len = @min(prng.random().intRangeAtMost(usize, 1, chunk.len), total - position);
+                for (chunk[0..len], position..) |*byte, i| byte.* = valueAt(i);
+                const result = io.operateTimeout(.{ .file_write_streaming = .{
+                    .file = file,
+                    .data = &.{chunk[0..len]},
+                } }, micros(prng.random().uintLessThan(u32, 20))) catch |err| switch (err) {
+                    error.Timeout => {
+                        util.increment(timeouts);
+                        continue; // so nothing was written
+                    },
+                    else => |e| return e,
+                };
+                position += try result.file_write_streaming;
+                // Now and then the other one has to wait.
+                if (prng.random().uintLessThan(u32, 50) == 0) try util.sleepMs(io, 1);
+            }
+        }
+        fn read(file: Io.File, timeouts: *u32) !void {
+            var chunk: [2048]u8 = undefined;
+            var prng: std.Random.DefaultPrng = .init(2);
+            var position: usize = 0;
+            while (position < total) {
+                const len = prng.random().intRangeAtMost(usize, 1, chunk.len);
+                const result = io.operateTimeout(.{ .file_read_streaming = .{
+                    .file = file,
+                    .data = &.{chunk[0..len]},
+                } }, micros(prng.random().uintLessThan(u32, 20))) catch |err| switch (err) {
+                    error.Timeout => {
+                        util.increment(timeouts);
+                        continue;
+                    },
+                    else => |e| return e,
+                };
+                const n = try result.file_read_streaming;
+                for (chunk[0..n], position..) |byte, i| try expectEqual(valueAt(i), byte);
+                position += n;
+                if (prng.random().uintLessThan(u32, 50) == 0) try util.sleepMs(io, 1);
+            }
+            try expectEqual(total, position);
+        }
+    };
+    for ([_]util.Pair{ try .pipe(), try .socket(std.os.linux.SOCK.STREAM) }) |pair| {
+        defer pair.close();
+        var timeouts: [2]u32 = @splat(0);
+        var writer = try io.concurrent(S.write, .{ pair.file(1), &timeouts[0] });
+        var reader = try io.concurrent(S.read, .{ pair.file(0), &timeouts[1] });
+        try reader.await(io);
+        try writer.await(io);
+        for (timeouts) |n| try expect(n > 0);
+    }
+}
+
+test "a byte that arrives when the time is up" {
+    const S = struct {
+        const rounds = 4000;
+        const timeout_us = 60;
+
+        fn now() i96 {
+            return Io.Timestamp.now(io, .awake).nanoseconds;
+        }
+        /// On a thread, since it has to be at work at the very same moment.
+        fn write(pair: util.Pair, round: *std.atomic.Value(u32)) void {
+            var prng: std.Random.DefaultPrng = .init(5);
+            for (1..rounds + 1) |i| {
+                while (round.load(.acquire) != i) std.atomic.spinLoopHint();
+                const at = now() + (timeout_us - 30 + prng.random().uintLessThan(u32, 100)) * std.time.ns_per_us;
+                while (now() < at) std.atomic.spinLoopHint();
+                pair.write(&.{@truncate(i)});
+            }
+        }
+    };
+    const pair: util.Pair = try .pipe();
+    defer pair.close();
+    var round: std.atomic.Value(u32) = .init(0);
+    const thread = try std.Thread.spawn(.{}, S.write, .{ pair, &round });
+    var buffer: [1]u8 = undefined;
+    const read: Io.Operation = .{ .file_read_streaming = .{ .file = pair.file(0), .data = &.{&buffer} } };
+    var lost: u32 = 0;
+    var late: u32 = 0;
+    for (1..S.rounds + 1) |i| {
+        round.store(@intCast(i), .release);
+        const result = io.operateTimeout(read, micros(S.timeout_us)) catch |err| late: {
+            if (err != error.Timeout) return err;
+            late += 1;
+            break :late io.operateTimeout(read, util.ms(2_000)) catch {
+                lost += 1;
+                if (lost == 3) break;
+                continue;
+            };
+        };
+        try expectEqual(1, try result.file_read_streaming);
+        try expectEqual(@as(u8, @truncate(i)), buffer[0]);
+    }
+    if (lost != 0) std.process.exit(1); // the thread is still waiting
+    thread.join();
+    try expect(late > 0 and late < S.rounds);
+}
+
+test "timeouts that race with datagrams lose none (TestReadFromTimeout)" {
+    const S = struct {
+        const total = 5000;
+        fn send(socket: *const Io.net.Socket, to: *const Io.net.IpAddress, window: *Io.Semaphore) !void {
+            var prng: std.Random.DefaultPrng = .init(3);
+            for (0..total) |i| {
+                // The kernel drops them if there are too many.
+                try window.wait(io);
+                const number: u32 = @intCast(i);
+                try socket.send(io, to, std.mem.asBytes(&number));
+                if (prng.random().uintLessThan(u32, 4) == 0) try io.sleep(.fromMicroseconds(5), .awake);
+            }
+        }
+    };
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const receiver = try address.bind(io, .{ .mode = .dgram });
+    defer receiver.close(io);
+    const sender = try address.bind(io, .{ .mode = .dgram });
+    defer sender.close(io);
+    var window: Io.Semaphore = .{ .permits = 32 };
+    var future = try io.concurrent(S.send, .{ &sender, &receiver.address, &window });
+    defer future.cancel(io) catch {};
+    const start = Io.Timestamp.now(io, .awake);
+    var prng: std.Random.DefaultPrng = .init(4);
+    var next: u32 = 0;
+    while (next < S.total) {
+        var buffer: [8]u8 = undefined;
+        const message = receiver.receiveTimeout(io, &buffer, micros(prng.random().uintLessThan(u32, 20))) catch |err| switch (err) {
+            error.Timeout => {
+                try expect(util.elapsedMs(io, start) < 15_000); // one was lost
+                continue;
+            },
+            else => |e| return e,
+        };
+        try expectEqual(next, std.mem.bytesToValue(u32, message.data[0..4]));
+        next += 1;
+        window.post(io);
+    }
+    try future.await(io);
 }
