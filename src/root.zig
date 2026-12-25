@@ -16,6 +16,7 @@ comptime {
 }
 
 test {
+    _ = @import("context.zig");
     _ = @import("StackPool.zig");
     _ = @import("Ring.zig");
     _ = Runtime;

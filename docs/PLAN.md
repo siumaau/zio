@@ -29,7 +29,7 @@ beyond `std.Io`, our own DNS resolver, and performance promises.
 | Topic | Decision |
 |---|---|
 | Base | New code. `Io/Uring.zig` is a reference only: it does not compile in 0.17.1 (`Io/Uring.zig:2405`, `:2528`) and its TCP slots are stubs. |
-| Scheduler | One thread, one ring, cooperative stackful fibers. Context switch from `std.Io.fiber`. |
+| Scheduler | One thread, one ring, cooperative stackful fibers. Own context switch, because that of `std.Io.fiber` in 0.17.1 loses registers in optimized builds (ziglang/zig#37728 on Codeberg). |
 | Caller | The thread that calls `init` becomes the main fiber, as in `Io/Uring.zig`. |
 | Foreign threads | Everything but tasks works from any thread. Futex wake is a system call; other calls are passed to an embedded `Io.Threaded`, except batches and connecting with a timeout, which it does not implement correctly. `async` runs eagerly, `concurrent` is unavailable, and awaiting a task or a group, adding to a group with tasks, or using a batch with pending operations of the owner thread panics. |
 | Stacks | Configurable, default 16 MiB of reserved address space, committed on demand, with a guard region of 1 MiB, a pool and a cap on live stacks. Overflow is fatal, unless a function in a build without stack probes has a frame larger than the guard. |

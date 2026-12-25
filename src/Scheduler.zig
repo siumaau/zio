@@ -26,12 +26,12 @@
 const Scheduler = @This();
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const Alignment = std.mem.Alignment;
 const assert = std.debug.assert;
 const linux = std.os.linux;
 
+const Context = @import("context.zig").Context;
 const Ring = @import("Ring.zig");
 const StackPool = @import("StackPool.zig");
 
@@ -90,7 +90,7 @@ pub fn isOwner(s: *const Scheduler) bool {
 }
 
 pub const Fiber = struct {
-    context: Io.fiber.Context = undefined,
+    context: Context = undefined,
     state: State = .parked,
     next: ?*Fiber = null,
     /// Of the task that the fiber was made for.
@@ -172,20 +172,8 @@ fn switchFrom(s: *Scheduler, self: *Fiber) void {
     next.state = .running;
     if (next == self) return;
     s.current = next;
-    contextSwitch(&self.context, &next.context);
+    self.context.switchTo(&next.context);
     s.afterSwitch();
-}
-
-inline fn contextSwitch(old: *Io.fiber.Context, new: *Io.fiber.Context) void {
-    // `Io.fiber.contextSwitch` of Zig 0.17.1 does not tell the compiler that
-    // x18 changes, which is an ordinary register on Linux. Callers of a
-    // function do not expect it to be preserved.
-    const mode: std.lang.CallModifier = if (builtin.cpu.arch == .aarch64) .never_inline else .always_inline;
-    @call(mode, switchTo, .{ old, new });
-}
-
-fn switchTo(old: *Io.fiber.Context, new: *Io.fiber.Context) void {
-    _ = Io.fiber.contextSwitch(&.{ .old = old, .new = new });
 }
 
 fn afterSwitch(s: *Scheduler) void {
@@ -356,7 +344,7 @@ pub fn spawn(
     @memcpy(context_copy, context);
     const task: *Task = @ptrFromInt(task_address);
     task.* = .{
-        .fiber = .{ .context = initialContext(task), .cancel = &task.fiber.own_cancel },
+        .fiber = .{ .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
         .member = .{ .fiber = &task.fiber, .cancel = &task.fiber.own_cancel },
         .scheduler = s,
         .stack = stack,
@@ -368,44 +356,8 @@ pub fn spawn(
     return task;
 }
 
-fn initialContext(task: *Task) Io.fiber.Context {
-    // The frame pointer carries the argument of `entry`.
-    const frame = @intFromPtr(task);
-    return switch (builtin.cpu.arch) {
-        .x86_64 => context: {
-            // As if called: the stack is misaligned by the return address,
-            // which is null to end stack traces.
-            const sp = frame - 8;
-            @as(*usize, @ptrFromInt(sp)).* = 0;
-            break :context .{ .rsp = sp, .rbp = frame, .rip = @intFromPtr(&entry) };
-        },
-        .aarch64 => .{ .sp = frame, .fp = frame, .pc = @intFromPtr(&entry) },
-        else => |arch| @compileError("unsupported architecture: " ++ @tagName(arch)),
-    };
-}
-
-fn entry() callconv(.naked) void {
-    switch (builtin.cpu.arch) {
-        .x86_64 => asm volatile (
-            \\ movq %%rbp, %%rdi
-            \\ xorl %%ebp, %%ebp
-            \\ jmp %[run:P]
-            :
-            : [run] "X" (&run),
-        ),
-        .aarch64 => asm volatile (
-            \\ mov x0, fp
-            \\ mov fp, #0
-            \\ mov lr, #0
-            \\ b %[run]
-            :
-            : [run] "X" (&run),
-        ),
-        else => |arch| @compileError("unsupported architecture: " ++ @tagName(arch)),
-    }
-}
-
-fn run(task: *Task) callconv(.c) noreturn {
+fn run(argument: *anyopaque) callconv(.c) noreturn {
+    const task: *Task = @ptrCast(@alignCast(argument));
     const s = task.scheduler;
     s.afterSwitch();
     switch (task.start) {
@@ -431,7 +383,7 @@ fn switchAwayForever(s: *Scheduler, task: *Task, stack: enum { release, keep }) 
     s.current = next;
     // Set only now: looking for a ready fiber runs on this stack.
     if (stack == .release) s.dead = task;
-    contextSwitch(&task.fiber.context, &next.context);
+    task.fiber.context.switchTo(&next.context);
     unreachable; // a finished fiber was resumed
 }
 
