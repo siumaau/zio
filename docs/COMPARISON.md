@@ -55,6 +55,12 @@ same runtime.
 * Network throughput is on a par with the others on one thread. On all processors
   it is seven to nine times as high with many connections, which is near reactor
   and behind lalinsky/zio.
+* lalinsky/zio is ahead there because it moves tasks that have started to idle
+  threads. Here they stay where they started, so more threads run out of work now
+  and then. With that turned off (`-Dscheduling=pinned`) it is as fast as this
+  project: 3.1 against 3.0 million per second with 512 connections, 2.0 against 1.9
+  with 64, where it otherwise has 3.6 and 2.5. These are from longer rounds on a
+  computer that was partly busy, so they do not compare with the table.
 * Several threads do not help with little to do: a single connection is slower,
   since its two ends run on different threads, and starting tasks takes longer,
   since any thread may take them.
