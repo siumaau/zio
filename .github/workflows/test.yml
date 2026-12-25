@@ -4,17 +4,19 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # x86_64 and aarch64
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
         optimize: [debug, safe]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: uname -r && sysctl kernel.io_uring_disabled
+      - run: uname -rm && sysctl kernel.io_uring_disabled
       - run: zig build test -Doptimize=${{ matrix.optimize }}
       - run: zig build test-own test-upstream -Doptimize=${{ matrix.optimize }} -Dring-entries=2
       # File reads take another path in the kernel there.
