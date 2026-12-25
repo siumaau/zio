@@ -1,2 +1,86 @@
 # zio
-zio
+
+An event-driven implementation of `std.Io` for Zig 0.17.1 on Linux. Tasks are
+fibers on one thread, and waiting is done by io_uring. It has no dependencies
+and no API of its own: code written against `std.Io` runs on it unchanged, within the limits
+below.
+
+Status: experimental. The name is provisional, since
+[another project](https://github.com/lalinsky/zio) has it already.
+
+## Use
+
+```zig
+const zio = @import("zio");
+
+pub fn main(init: std.process.Init) !void {
+    var runtime: zio.Runtime = undefined;
+    try runtime.init(init.gpa, .{ .environ = init.minimal.environ });
+    defer runtime.deinit();
+    const io = runtime.io();
+
+    var future = try io.concurrent(work, .{io});
+    try future.await(io);
+}
+```
+
+`zig build example -- 7000` runs a [TCP echo server](examples/echo.zig).
+
+## Requirements
+
+* Zig 0.17.1. `std.Io` changes between releases.
+* Linux 6.7 or later with io_uring enabled. Many container sandboxes disable
+  it, and then `init` returns `error.PermissionDenied`.
+* x86_64. The code compiles for aarch64, but has never run there.
+
+## What to know
+
+* The thread that calls `init` owns the runtime. All tasks run on it, one at a
+  time, and switch only inside calls to the `Io`. A long computation stalls the
+  others.
+* `runtime` must not move after `init`, and a thread can have one at a time.
+* Other threads may use the same `Io`: mutexes, events and queues work between
+  them and tasks. There, `async` runs its function at once, and `concurrent`
+  returns `error.ConcurrencyUnavailable`. Futures, groups with tasks, and
+  batches with pending operations belong to the runtime's thread if they were
+  started there. Using them on another one panics.
+* Each task has a stack of 16 MiB of address space by default. Only what is
+  touched takes memory. Overflow hits a guard region of 1 MiB and crashes the
+  program. In ReleaseFast and ReleaseSmall, which do not probe the stack, a
+  function with an even larger frame could step over it.
+* Beyond `max_tasks`, `async` runs its function at once and `concurrent` returns
+  `error.ConcurrencyUnavailable`. A cancel request for a task that runs others
+  this way is delivered to each of them, unless the task is protected.
+* Sockets, pipes, reading and writing files, timers, and waiting for processes
+  use the ring. What it cannot do, such as opening files and looking up names,
+  runs in `std.Io.Threaded` on other threads. [docs/SLOTS.md](docs/SLOTS.md) has
+  the full list. If no thread can be started, such calls return
+  `error.SystemResources`, or `-ENOMEM` for a device control. The few that cannot
+  report it block the runtime.
+* Sending files over sockets directly is not implemented, as in
+  `std.Io.Threaded`. `std` falls back to copying.
+* Canceling an operation waits until the kernel has let go of it. If it
+  succeeded in the meantime, the result is kept, and the request stays pending
+  for the next cancelation point.
+
+## Tests
+
+`zig build test` runs everything. Parts of it:
+
+| Step | |
+|---|---|
+| `test-upstream` | The tests of `std.Io` from the Zig repository, [unmodified](tests/upstream). Upstream skips one of the 53 unconditionally; it is run here as an additional test. |
+| `test-own` | Tests of this project, and 72 adapted from lalinsky/zio: threads, exhaustion, failing system calls, and canceling a program at each of its calls. |
+| `test-lifecycle` | Data, cancel requests and deadlines racing one another, with stacks and descriptors reused at once. `-Diterations`, `-Dentries`, `-Dseed` |
+| `test-fatal` | Mistakes that must stop the program. |
+| `test-harness` | Whether the above would notice: known good and known bad subjects. |
+
+Each test runs in a process of its own, which must not hang, leak memory or
+leave descriptors open. An unexpected skip is a failure. Arguments for the
+runner go after `--`: `--filter=`, `--repeat=`, `--timeout=`, `--jobs=`,
+`--cwd=`.
+
+## License
+
+Apache-2.0. Some of the tests come from other projects under the MIT license, see
+[NOTICE](NOTICE).

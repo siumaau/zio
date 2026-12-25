@@ -1,0 +1,55 @@
+# Outcomes of the upstream tests with the backend `no_concurrency`.
+pass Io_test.test.write a file, read it, then delete it
+pass Io_test.test.File.Writer.seekTo
+pass Io_test.test.file discard
+pass Io_test.test.File.setLength
+pass Io_test.test.legacy setLength
+pass Io_test.test.setTimestamps
+pass Io_test.test.Group
+skip Io_test.test.Group.cancel
+fail Io_test.test.Group.concurrent
+fail Io_test.test.Group materializes error.Cancel
+fail Io_test.test.Group task receives cancelation unknowingly
+pass Io_test.test.Queue
+pass Io_test.test.Queue.close single-threaded
+skip Io_test.test.Event
+skip Io_test.test.recancel
+skip Io_test.test.swapCancelProtection
+skip Io_test.test.cancel futex wait
+skip Io_test.test.cancel sleep
+skip Io_test.test.tasks spawned in group after Group.cancel are canceled
+pass Io_test.test.random
+pass Io_test.test.randomSecure
+pass Io_test.test.memory mapping
+pass Io_test.test.read from a file using Batch.awaitAsync API
+pass Io_test.test.Event smoke test
+pass Io_test.test.Event signaling
+pass Io_test.test.Event broadcast
+skip Io_test.test.Select
+skip Io_test.test.Select with empty buffer, no deadlock
+pass Io_test.test.Select.cancel with no tasks, no deadlock
+skip Io_test.test.Condition.waitTimeout
+skip Io_test.test.Condition.waitUncancelable
+pass Io_net_test.test.parse and render IP addresses at comptime
+pass Io_net_test.test.format IPv6 address with no zero runs
+pass Io_net_test.test.parse IPv6 addresses and check compressed form
+pass Io_net_test.test.parse IPv6 address, check raw bytes
+pass Io_net_test.test.parse and render IPv6 addresses
+pass Io_net_test.test.IPv6 address parse failures
+pass Io_net_test.test.invalid but parseable IPv6 scope ids
+pass Io_net_test.test.oversized IPv6 scope id
+pass Io_net_test.test.parse and render IPv4 addresses
+pass Io_net_test.test.parse Ip4Address from IpAddress
+online Io_net_test.test.resolve DNS
+skip Io_net_test.test.listen on a port, send bytes, receive bytes
+pass Io_net_test.test.listen on an in use port
+skip Io_net_test.test.listen on a unix socket, send bytes, receive bytes
+skip Io_net_test.test.listen on a unix socket, pass file descriptor
+pass Io_net_test.test.decompress compressed DNS name
+skip Io_net_test.test.cancel accept
+pass Io_net_test.test.UDP send and receive
+pass Io_net_test.test.UDP sendTimeout and receiveTimeout
+pass Io_net_test.test.UDP sendMany 2 and receive 2
+pass Io_net_test.test.UDP sendManyTimeout 1 recvManyTimeout 2
+pass Io_net_test.test.UDP concurrency and timeouts
+skip Io_net_test.test.listen on a port, send bytes, receive bytes (enabled)

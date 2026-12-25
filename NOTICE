@@ -1,0 +1,15 @@
+zio
+
+This product includes software from the Zig project
+(https://codeberg.org/ziglang/zig), Copyright (c) Zig contributors, under the
+MIT license, which is reproduced in tests/upstream/LICENSE:
+
+* tests/upstream/Io_test.zig and tests/upstream/Io_net_test.zig, unmodified.
+* The mapping of system errors to Zig errors in src/operations.zig and
+  src/net.zig follows lib/std/Io/Threaded.zig.
+
+It includes software from https://github.com/lalinsky/zio, Copyright (c) 2025
+Lukas Lalinsky, under the MIT license, which is reproduced at the top of the
+file:
+
+* tests/own/lalinsky.zig, adapted.

@@ -1,0 +1,22 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [debug, safe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: uname -r && sysctl kernel.io_uring_disabled
+      - run: zig build test -Doptimize=${{ matrix.optimize }}
+      - run: zig build test-own test-upstream -Doptimize=${{ matrix.optimize }} -Dring-entries=2
+      # File reads take another path in the kernel there.
+      - run: zig build test-own -Doptimize=${{ matrix.optimize }} -- --cwd=/dev/shm
+      - run: zig build test-lifecycle -Doptimize=${{ matrix.optimize }} -Diterations=100000

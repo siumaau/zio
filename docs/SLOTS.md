@@ -1,0 +1,119 @@
+# Slots
+
+How each function of `std.Io.VTable` is implemented. Written by
+`zig build slots`.
+
+* native: by the scheduler and the ring.
+* direct: by a system call on the calling thread that does not wait for
+  other tasks, processes or peers.
+* offloaded: by `std.Io.Threaded` on another thread, while the task is
+  parked.
+
+| Slot | Kind |
+|---|---|
+| `crashHandler` | native |
+| `async` | native |
+| `concurrent` | native |
+| `await` | native |
+| `cancel` | native |
+| `groupAsync` | native |
+| `groupConcurrent` | native |
+| `groupAwait` | native |
+| `groupCancel` | native |
+| `recancel` | native |
+| `swapCancelProtection` | native |
+| `checkCancel` | native |
+| `futexWait` | native |
+| `futexWaitUncancelable` | native |
+| `futexWake` | native |
+| `operate` | native |
+| `batchAwaitAsync` | native |
+| `batchAwaitConcurrent` | native |
+| `batchCancel` | native |
+| `dirCreateDir` | offloaded |
+| `dirCreateDirPath` | offloaded |
+| `dirCreateDirPathOpen` | offloaded |
+| `dirOpenDir` | offloaded |
+| `dirStat` | offloaded |
+| `dirStatFile` | offloaded |
+| `dirAccess` | offloaded |
+| `dirCreateFile` | offloaded |
+| `dirCreateFileAtomic` | offloaded |
+| `dirOpenFile` | offloaded |
+| `dirClose` | direct |
+| `dirRead` | offloaded |
+| `dirRealPath` | offloaded |
+| `dirRealPathFile` | offloaded |
+| `dirDeleteFile` | offloaded |
+| `dirDeleteDir` | offloaded |
+| `dirRename` | offloaded |
+| `dirRenamePreserve` | offloaded |
+| `dirSymLink` | offloaded |
+| `dirReadLink` | offloaded |
+| `dirSetOwner` | offloaded |
+| `dirSetFileOwner` | offloaded |
+| `dirSetPermissions` | offloaded |
+| `dirSetFilePermissions` | offloaded |
+| `dirSetTimestamps` | offloaded |
+| `dirHardLink` | offloaded |
+| `fileStat` | offloaded |
+| `fileLength` | offloaded |
+| `fileClose` | direct |
+| `fileWritePositional` | native |
+| `fileWriteFileStreaming` | offloaded |
+| `fileWriteFilePositional` | offloaded |
+| `fileReadPositional` | native |
+| `fileSeekBy` | direct |
+| `fileSeekTo` | direct |
+| `fileSync` | native |
+| `fileIsTty` | direct |
+| `fileEnableAnsiEscapeCodes` | direct |
+| `fileSupportsAnsiEscapeCodes` | direct |
+| `fileSetLength` | offloaded |
+| `fileSetOwner` | offloaded |
+| `fileSetPermissions` | offloaded |
+| `fileSetTimestamps` | offloaded |
+| `fileLock` | offloaded |
+| `fileTryLock` | direct |
+| `fileUnlock` | direct |
+| `fileDowngradeLock` | offloaded |
+| `fileRealPath` | offloaded |
+| `fileHardLink` | offloaded |
+| `fileMemoryMapCreate` | offloaded |
+| `fileMemoryMapDestroy` | offloaded |
+| `fileMemoryMapSetLength` | offloaded |
+| `fileMemoryMapRead` | offloaded |
+| `fileMemoryMapWrite` | offloaded |
+| `processExecutableOpen` | offloaded |
+| `processExecutablePath` | offloaded |
+| `lockStderr` | native |
+| `tryLockStderr` | native |
+| `unlockStderr` | native |
+| `processCurrentPath` | direct |
+| `processSetCurrentDir` | offloaded |
+| `processSetCurrentPath` | offloaded |
+| `processReplace` | direct |
+| `processSpawn` | offloaded |
+| `childWait` | native |
+| `childKill` | offloaded |
+| `progressParentFile` | direct |
+| `inheritParentDir` | direct |
+| `inheritParentFile` | direct |
+| `now` | direct |
+| `clockResolution` | direct |
+| `sleep` | native |
+| `random` | direct |
+| `randomSecure` | direct |
+| `netListenIp` | direct |
+| `netAccept` | native |
+| `netBindIp` | direct |
+| `netConnectIp` | native |
+| `netListenUnix` | direct |
+| `netConnectUnix` | native |
+| `netSocketCreatePair` | direct |
+| `netWriteFile` | offloaded |
+| `netClose` | direct |
+| `netShutdown` | direct |
+| `netInterfaceNameResolve` | direct |
+| `netInterfaceName` | direct |
+| `netLookup` | offloaded |

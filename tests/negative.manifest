@@ -1,0 +1,8 @@
+pass negative.test.passes
+pass negative.test.reaches the backend
+skip negative.test.is skipped
+fail negative.test.fails
+crash negative.test.crashes, panics: on purpose
+timeout negative.test.hangs
+memory_leak negative.test.leaks memory
+descriptor_leak negative.test.leaks a descriptor
