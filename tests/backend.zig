@@ -67,6 +67,7 @@ fn Forwarding(comptime without_concurrency: bool) type {
             if (without_concurrency) {
                 v.concurrent = refuseConcurrent;
                 v.groupConcurrent = refuseGroupConcurrent;
+                v.groupAsync = groupAsyncEager;
             }
             break :vtable v;
         };
@@ -85,6 +86,18 @@ fn Forwarding(comptime without_concurrency: bool) type {
             _: *const fn (*const anyopaque, *anyopaque) void,
         ) Io.ConcurrentError!*Io.AnyFuture {
             return error.ConcurrencyUnavailable;
+        }
+
+        /// Tests that fail return without awaiting their group. A thread would
+        /// still write to it, on a stack that is used for something else.
+        fn groupAsyncEager(
+            _: ?*anyopaque,
+            _: *Io.Group,
+            context: []const u8,
+            _: std.mem.Alignment,
+            start: *const fn (*const anyopaque) void,
+        ) void {
+            start(context.ptr);
         }
 
         fn refuseGroupConcurrent(
