@@ -480,10 +480,10 @@ test "futex wake counts" {
     var group: Io.Group = .init;
     defer group.cancel(io);
     for (0..10) |_| try group.concurrent(io, S.wait, .{ &word, &woken });
-    try util.sleepMs(io, 5);
+    try util.settle(io);
     for ([_]u32{ 0, 1, 3, std.math.maxInt(u32) }, [_]u32{ 0, 1, 4, 10 }) |n, total| {
         io.futexWake(u32, &word, n);
-        try util.sleepMs(io, 5);
+        try util.settle(io);
         try expectEqual(total, woken);
     }
     try group.await(io);
@@ -531,7 +531,7 @@ test "a wake is not lost to a canceled task" {
         var woken = [_]u32{ 0, 0 };
         var a = try io.concurrent(S.wait, .{ &word, &woken[0] });
         var b = try io.concurrent(S.wait, .{ &word, &woken[1] });
-        try util.sleepMs(io, 1);
+        try util.settle(io);
         try expectError(error.Canceled, a.cancel(io));
         io.futexWake(u32, &word, 1);
         try b.await(io);
@@ -541,7 +541,7 @@ test "a wake is not lost to a canceled task" {
     {
         var woken: u32 = 0;
         var a = try io.concurrent(S.wait, .{ &word, &woken });
-        try util.sleepMs(io, 1);
+        try util.settle(io);
         io.futexWake(u32, &word, 1);
         try a.cancel(io);
         try expectEqual(1, woken);
@@ -604,7 +604,7 @@ test "listening for other threads after a completion was reaped early" {
     // Someone has to be waiting for the runtime to listen.
     var other: u32 = 0;
     var future = try io.concurrent(S.wait, .{&other});
-    try util.sleepMs(io, 1);
+    try util.settle(io);
     // As if a thread were late to announce waiters that were found already
     _ = scheduler.mailbox.signal.fetchAdd(1, .release);
     _ = linux.futex_3arg(&scheduler.mailbox.signal.raw, .{ .cmd = .WAKE, .private = true }, 1);
@@ -633,7 +633,7 @@ test "a wake is for one address only" {
     };
     var group: Io.Group = .init;
     for (0..n) |i| try group.concurrent(io, S.wait, .{i});
-    try util.sleepMs(io, 1);
+    try util.settle(io);
     // The last ones first, so that others come before them in their buckets
     for (0..n) |i| {
         io.futexWake(u32, &S.words[n - 1 - i], 1);

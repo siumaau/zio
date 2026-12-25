@@ -31,6 +31,10 @@ scheduler: Scheduler,
 workers: []Worker = &.{},
 /// Tasks that have been neither awaited nor, in a group, finished.
 live: std.atomic.Value(usize) = .init(0),
+/// All workers have started. Until then they must not look at `workers`.
+complete: std.atomic.Value(bool) = .init(false),
+/// How many workers were summoned and are searching for tasks. See `Offers`.
+searching: std.atomic.Value(u32) = .init(0),
 max_tasks: usize,
 placement: Options.Placement,
 spare_stacks: StackPool.Spare,
@@ -105,9 +109,9 @@ pub const Options = struct {
     environ: std.process.Environ = .empty,
 
     pub const Placement = enum {
-        /// On the worker that starts the task, unless another one has less to do.
+        /// On whichever worker takes it first, or on one with fewer tasks.
         balanced,
-        /// Always on another worker, in turn. For tests.
+        /// Always on another worker. For tests.
         scattered,
     };
 };
@@ -157,8 +161,8 @@ pub fn init(rt: *Runtime, gpa: Allocator, options: Options) InitError!void {
         rt.stopWorkers(workers[0..started]);
         return err;
     };
-    // Nobody looks at it before there are tasks.
     rt.workers = workers;
+    rt.complete.store(true, .seq_cst);
 }
 
 fn stopWorkers(rt: *Runtime, workers: []Worker) void {

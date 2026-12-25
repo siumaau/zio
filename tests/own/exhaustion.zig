@@ -6,6 +6,7 @@ const expect = testing.expect;
 const expectEqual = testing.expectEqual;
 const linux = std.os.linux;
 const zio = @import("zio");
+const backend = @import("backend");
 const util = @import("util.zig");
 const Runtime = zio.Runtime;
 
@@ -62,7 +63,7 @@ fn drivers(rt: *Runtime) !void {
 
 test "groups that run members inline" {
     for ([_]usize{ 4, 5, 6, 9, 14 }) |max| {
-        try util.withRuntime(.{ .workers = 4, .placement = .scattered, .max_tasks = max }, drivers);
+        try util.withRuntime(.{ .workers = 4, .placement = backend.placement, .max_tasks = max }, drivers);
         try util.withRuntime(.{ .workers = 3, .max_tasks = max }, drivers);
     }
 }
@@ -91,7 +92,7 @@ test "stacks move between workers" {
         }
     };
     for ([_]usize{ 0, 1, 7, 8, 40, 200 }) |cached| {
-        try util.withRuntime(.{ .workers = 4, .placement = .scattered, .cached_stacks = cached }, S.f);
+        try util.withRuntime(.{ .workers = 4, .placement = backend.placement, .cached_stacks = cached }, S.f);
         try util.withRuntime(.{ .workers = 4, .cached_stacks = cached }, S.f);
     }
 }
@@ -136,7 +137,7 @@ test "a batch with a device control moves" {
             }
         }
     };
-    try util.withRuntime(.{ .workers = 4, .placement = .scattered }, S.f);
+    try util.withRuntime(.{ .workers = 4, .placement = backend.placement }, S.f);
 }
 
 test "canceling a task that runs others inline" {
@@ -169,5 +170,5 @@ test "canceling a task that runs others inline" {
             }
         }
     };
-    try util.withRuntime(.{ .workers = 2, .placement = .scattered, .max_tasks = 1 }, S.f);
+    try util.withRuntime(.{ .workers = 2, .placement = backend.placement, .max_tasks = 1 }, S.f);
 }

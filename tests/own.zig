@@ -7,6 +7,7 @@ test {
     _ = @import("own/lalinsky.zig");
     _ = @import("own/offload.zig");
     _ = @import("own/go.zig");
+    _ = @import("own/offers.zig");
     _ = @import("own/parallel.zig");
     _ = @import("own/exhaustion.zig");
 }

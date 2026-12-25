@@ -1,5 +1,5 @@
-//! Several workers. Every task is started on another worker than the one that
-//! starts it, unless a test says otherwise.
+//! Several workers. With `-Dplacement=scattered`, the default, every task starts on
+//! another worker than the one that starts it, unless a test says otherwise.
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
@@ -8,10 +8,11 @@ const expectEqual = testing.expectEqual;
 const expectError = testing.expectError;
 const linux = std.os.linux;
 const zio = @import("zio");
+const backend = @import("backend");
 const util = @import("util.zig");
 
 const Runtime = zio.Runtime;
-const options: Runtime.Options = .{ .workers = 4, .placement = .scattered };
+const options: Runtime.Options = .{ .workers = 4, .placement = backend.placement };
 
 fn load(ptr: *const u32) u32 {
     return @atomicLoad(u32, ptr, .monotonic);
@@ -33,7 +34,7 @@ test "tasks run at the same time" {
             for (&futures) |*future| future.await(io);
         }
     };
-    try util.withRuntime(options, S.f);
+    try util.withRuntime(.{ .workers = 4 }, S.f);
 }
 
 test "small tasks that compute spread over idle workers" {
@@ -210,7 +211,7 @@ test "a group ends while the task that waits for it is canceled" {
             future.await(io);
         }
     };
-    try util.withRuntime(.{ .workers = 6, .placement = .scattered }, S.f);
+    try util.withRuntime(.{ .workers = 6, .placement = backend.placement }, S.f);
 }
 
 test "locks, conditions and queues between workers" {
@@ -368,7 +369,7 @@ test "the limit on tasks holds for all workers together" {
             for (0..4) |i| try expectEqual(0, rt.schedulerAt(i).load.load(.monotonic));
         }
     };
-    try util.withRuntime(.{ .workers = 4, .placement = .scattered, .max_tasks = 20 }, S.f);
+    try util.withRuntime(.{ .workers = 4, .placement = backend.placement, .max_tasks = 20 }, S.f);
 }
 
 test "standard error is locked by one task of all" {

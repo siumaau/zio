@@ -114,7 +114,7 @@ const Entry = struct {
             .@"1",
         );
         entry.task = task;
-        s.launch(task);
+        s.launchHere(task);
         entry.state.in_flight += 1;
     }
 

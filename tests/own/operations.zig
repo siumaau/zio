@@ -168,7 +168,7 @@ test "a batch that is dropped because of an earlier cancel request" {
         pipe.write("x");
         var buffers: [2][1]u8 = @splat(@splat(0));
         var future = try io.concurrent(S.f, .{ pipe, other, &buffers, how });
-        try util.sleepMs(io, 2);
+        try util.settle(io);
         try future.cancel(io);
         other.write("y");
         try util.sleepMs(io, 1);

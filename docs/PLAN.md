@@ -31,7 +31,7 @@ beyond `std.Io`, our own DNS resolver, and performance promises.
 | Base | New code. `Io/Uring.zig` is a reference only: it does not compile in 0.17.1 (`Io/Uring.zig:2405`, `:2528`) and its TCP slots are stubs. |
 | Scheduler | One thread, one ring, cooperative stackful fibers, for each worker. Own context switch, because that of `std.Io.fiber` in 0.17.1 loses registers in optimized builds (ziglang/zig#37728 on Codeberg). |
 | Workers | One by default, because programs may rely on tasks that run one at a time. A fiber never moves to another thread: compilers may keep the address of a thread-local variable across a switch, and operations belong to a ring. So only the thread of a fiber touches it, and others send messages to its scheduler, for which they need a system call only while that is asleep. |
-| Placement | On the worker that starts the task, unless that has something ready and another one is asleep, or it has 8 tasks more than another one. Nothing is rebalanced or stolen. |
+| Placement | Until a task starts, any worker may take it: it is offered, and one sleeping worker at a time is summoned to search, as in the scheduler of Go. When it is about to start, it is sent to another worker if that one has fewer tasks. So tasks that wait are spread, and small ones that compute stay together. A task that has started does not move, even if its worker is busy with another one. |
 | End of a task | Announced by the next fiber, when the stack is not in use anymore, since the awaiter may run on another thread and release it. |
 | Caller | The thread that calls `init` becomes the main fiber, as in `Io/Uring.zig`. |
 | Foreign threads | Everything but tasks works from any thread. Futexes work across threads; other calls are passed to an embedded `Io.Threaded`, except batches and connecting with a timeout, which it does not implement correctly. `async` runs eagerly, `concurrent` is unavailable, and awaiting a task or a group, adding to a group with tasks, or using a batch with pending operations of the owner thread panics. |
@@ -104,8 +104,8 @@ Alongside M1, without blocking it: run the same suite against lalinsky/zio and
 reactor in a sandbox. The results show where a new runtime adds value. See
 [COMPARISON.md](COMPARISON.md).
 
-Several workers were added after M6. After 0.1: stealing tasks that have not
-started, an epoll fallback.
+Several workers were added after M6, and that idle ones take tasks that have not
+started. After 0.1: an epoll fallback.
 
 ## Risks
 

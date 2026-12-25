@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
     const backend = b.option(Backend, "backend", "The Io to run test-upstream and test-own on") orelse .zio;
     const ring_entries = b.option(u16, "ring-entries", "Submission queue size in tests") orelse 256;
     const workers = b.option(u16, "workers", "Number of threads that run tasks in tests") orelse 1;
-    const balanced = b.option(bool, "balanced", "Place tasks in tests as in programs, not always on another worker") orelse false;
+    const placement = b.option(Placement, "placement", "Where tasks start in tests with several workers") orelse .scattered;
     const verbose = b.option(bool, "verbose", "Print details in tests") orelse false;
 
     const zio = b.addModule("zio", .{
@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .ring_entries = ring_entries,
         .workers = workers,
-        .balanced = balanced,
+        .placement = placement,
         .verbose = verbose,
     };
 
@@ -143,7 +143,7 @@ const Suite = struct {
     optimize: std.lang.Optimize,
     ring_entries: u16,
     workers: u16,
-    balanced: bool,
+    placement: Placement,
     verbose: bool,
 
     fn upstream(s: Suite, backend: Backend, manifest: []const u8) *std.Build.Step.Run {
@@ -174,7 +174,7 @@ const Suite = struct {
         options.addOption(Backend, "backend", backend);
         options.addOption(u16, "ring_entries", s.ring_entries);
         options.addOption(u16, "workers", s.workers);
-        options.addOption(bool, "balanced", s.balanced);
+        options.addOption([]const u8, "placement", @tagName(s.placement));
         options.addOption(bool, "verbose", s.verbose);
         const backend_module = b.createModule(.{
             .root_source_file = b.path("tests/backend.zig"),
@@ -202,3 +202,6 @@ const Suite = struct {
         return r;
     }
 };
+
+/// `Runtime.Options.Placement`
+const Placement = enum { balanced, scattered };

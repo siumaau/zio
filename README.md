@@ -40,10 +40,9 @@ pub fn main(init: std.process.Init) !void {
 * By default all tasks run on the thread that calls `init`, one at a time, and
   switch only inside calls to the `Io`. A long computation stalls the others.
 * With `.workers = n` in the options, tasks run on n threads. Then they run at the
-  same time, and must protect what they share, for example with `Io.Mutex`. A
-  task stays on the thread on which it starts: usually that of the task that
-  started it, unless that one is busy and another one is not. There is no
-  balancing afterwards.
+  same time, and must protect what they share, for example with `Io.Mutex`. A new
+  task is run by whichever thread has time. Then it stays there, so a long
+  computation still stalls the tasks that started on the same thread.
 * `runtime` must not move after `init`, and a thread can have one at a time.
 * Other threads may use the same `Io`: mutexes, events and queues work between
   them and tasks. There, `async` runs its function at once, and `concurrent`
@@ -82,7 +81,7 @@ pub fn main(init: std.process.Init) !void {
 | `test-own` | Tests of this project, and 72 adapted from lalinsky/zio, some from Go: threads, exhaustion, failing system calls, and canceling a program at each of its calls. |
 | `test-lifecycle` | Data, cancel requests and deadlines racing one another, with stacks and descriptors reused at once. `-Diterations`, `-Dentries`, `-Dseed` |
 | `test-fatal` | Mistakes that must stop the program. |
-| `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it. |
+| `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it, or with `-Dplacement=balanced` where it would in a program. |
 | `test-harness` | Whether the above would notice: known good and known bad subjects. |
 
 Each test runs in a process of its own, which must not hang, leak memory or

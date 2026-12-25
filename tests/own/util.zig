@@ -11,6 +11,12 @@ pub fn sleepMs(io: Io, n: i64) Io.Cancelable!void {
     return io.sleep(.fromMilliseconds(n), .awake);
 }
 
+/// Until all tasks that can run have come to wait. With several workers, others
+/// than this one have to get there.
+pub fn settle(io: Io) Io.Cancelable!void {
+    return sleepMs(io, if (@import("backend").workers == 1) 5 else 50);
+}
+
 /// Lets the other tasks and the ring run.
 pub fn yield(io: Io) void {
     io.sleep(.zero, .awake) catch unreachable;

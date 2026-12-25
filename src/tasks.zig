@@ -112,7 +112,7 @@ pub fn groupConcurrent(
     const rt: *Runtime = .from(userdata);
     if (!rt.isOwner()) return error.ConcurrencyUnavailable;
     const s = rt.current();
-    const task = s.create(s.place(), .{ .group = start }, context, context_alignment, 0, .@"1") catch
+    const task = s.create(s.firstHome(), .{ .group = start }, context, context_alignment, 0, .@"1") catch
         return error.ConcurrencyUnavailable;
     Group.addTask(rt, group, task);
     s.launch(task);

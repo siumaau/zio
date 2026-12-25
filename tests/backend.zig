@@ -19,6 +19,7 @@ pub const setUp = implementation.setUp;
 pub const tearDown = implementation.tearDown;
 /// Number of threads that run tasks
 pub const workers = options.workers;
+pub const placement = @field(zio.Runtime.Options.Placement, options.placement);
 /// Calls that went through a table of `forward.zig`.
 pub const forwarded = if (@hasDecl(implementation, "calls")) &implementation.calls else {};
 /// The runtime under test, for tests that look behind the interface.
@@ -33,7 +34,7 @@ const Native = struct {
             .environ = environ,
             .ring_entries = options.ring_entries,
             .workers = options.workers,
-            .placement = if (options.balanced) .balanced else .scattered,
+            .placement = placement,
         });
     }
 
