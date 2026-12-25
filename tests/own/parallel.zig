@@ -338,6 +338,44 @@ test "a batch moves to another worker" {
     try util.withRuntime(options, S.f);
 }
 
+test "the time to take over a batch counts for its timeout" {
+    const S = struct {
+        fn read(io: Io, batch: *Io.Batch, started: *u32) !void {
+            const start = Io.Timestamp.now(io, .awake);
+            util.increment(started);
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(400), .clock = .awake } };
+            try expectError(error.Timeout, batch.awaitConcurrent(io, timeout));
+            const elapsed = util.elapsedMs(io, start);
+            try expect(elapsed >= 400 and elapsed < 650);
+        }
+        fn f(rt: *Runtime) !void {
+            const io = rt.io();
+            const pipes: [2]util.Pair = .{ try .pipe(), try .pipe() };
+            defer for (pipes) |pipe| pipe.close();
+            var buffers: [2][1]u8 = undefined;
+            var storage: [2]Io.Operation.Storage = undefined;
+            var batch: Io.Batch = .init(&storage);
+            const vectors: [2][1][]u8 = .{ .{&buffers[0]}, .{&buffers[1]} };
+            for (&pipes, &vectors) |pipe, *vector| _ = batch.add(.{ .file_read_streaming = .{
+                .file = pipe.file(0),
+                .data = vector,
+            } });
+            pipes[0].write("a");
+            try batch.awaitConcurrent(io, .none);
+            try expectEqual(0, batch.next().?.index);
+            var started: u32 = 0;
+            var future = try io.concurrent(read, .{ io, &batch, &started });
+            while (load(&started) == 0) std.atomic.spinLoopHint();
+            // The other worker needs this one to get at the operations.
+            const start = Io.Timestamp.now(io, .awake);
+            while (util.elapsedMs(io, start) < 300) std.atomic.spinLoopHint();
+            try future.await(io);
+            batch.cancel(io);
+        }
+    };
+    try util.withRuntime(options, S.f);
+}
+
 test "the limit on tasks holds for all workers together" {
     const S = struct {
         fn spawn(io: Io, start: *Io.Event, peak: *std.atomic.Value(u32), live: *std.atomic.Value(u32)) void {

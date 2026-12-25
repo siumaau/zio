@@ -93,7 +93,8 @@ test "tasks that wait are spread" {
         fn wait(io: Io, done: *Io.Event) void {
             done.waitUncancelable(io);
         }
-        fn isEven(rt: *Runtime) !bool {
+        /// Returns how many of 100 tasks one worker got at most.
+        fn largestShare(rt: *Runtime) !usize {
             const io = rt.io();
             var done: Io.Event = .unset;
             var group: Io.Group = .init;
@@ -113,16 +114,15 @@ test "tasks that wait are spread" {
             done.set(io);
             try group.await(io);
             try expectEqual(100, sum);
-            return most <= 50;
+            return most;
         }
         fn f(rt: *Runtime) !void {
             // If the computer is busy, a worker that gets no time leaves its share
-            // to the others. Without `Task.sent` it is even in at most one of five.
-            var even: u32 = 0;
-            for (0..20) |_| if (try isEven(rt)) {
-                even += 1;
-            };
-            try expect(even >= 5);
+            // to the others, so look at the average. It is about 45, and 65 to 85
+            // if tasks are only taken and not sent.
+            var sum: usize = 0;
+            for (0..20) |_| sum += try largestShare(rt);
+            try expect(sum / 20 < 60);
         }
     };
     try util.withRuntime(.{ .workers = 4 }, S.f);
@@ -209,4 +209,44 @@ test "ready tasks and new ones take turns" {
         }
     };
     try util.withRuntime(.{ .workers = 2 }, S.f);
+}
+
+test "a cancel request does not depend on a worker where the task was before" {
+    const S = struct {
+        const Shared = struct {
+            group: Io.Group = .init,
+            future: Io.Future(void) = undefined,
+            offered: u32 = 0,
+            ended: u32 = 0,
+        };
+        fn untilCanceled(io: Io, shared: *Shared) void {
+            // Gives way, since the task that cancels may be on this worker.
+            while (io.sleep(.zero, .awake)) |_| {} else |_| {}
+            util.increment(&shared.ended);
+        }
+        /// Never looks at its messages before the others have ended.
+        fn create(io: Io, shared: *Shared) void {
+            shared.future = io.concurrent(untilCanceled, .{ io, shared }) catch unreachable;
+            shared.group.concurrent(io, untilCanceled, .{ io, shared }) catch unreachable;
+            util.increment(&shared.offered);
+            while (load(&shared.ended) != 2) std.atomic.spinLoopHint();
+        }
+        fn f(rt: *Runtime) !void {
+            const io = rt.io();
+            for (0..500) |i| {
+                var shared: Shared = .{};
+                var creator = try io.concurrent(create, .{ io, &shared });
+                while (load(&shared.offered) == 0) std.atomic.spinLoopHint();
+                // Sometimes they have started, sometimes they are about to move.
+                spin(i % 100 * 20);
+                shared.group.cancel(io);
+                shared.future.cancel(io);
+                creator.await(io);
+            }
+            // Nobody is left who would keep others from being summoned.
+            try util.sleepMs(io, 20);
+            try expectEqual(0, rt.searching.load(.monotonic));
+        }
+    };
+    try util.withRuntime(.{ .workers = 4 }, S.f);
 }

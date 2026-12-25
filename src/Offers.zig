@@ -6,8 +6,8 @@
 //! while one that was summoned is still searching. A worker that found several
 //! tasks summons the next. This is how the scheduler of Go does it.
 //!
-//! No worker goes to sleep while there are offers, but searches until it has some
-//! or there are none: it announces that it sleeps, and then looks at all of them.
+//! A worker that sees offers does not go to sleep, but searches until it has some
+//! or there are none. It cannot miss them: it announces that it sleeps, and then looks at all of them.
 //! A worker that makes an offer does it in the opposite order, so one sees the
 //! other.
 const Offers = @This();
@@ -19,8 +19,8 @@ const Runtime = @import("Runtime.zig");
 const Scheduler = @import("Scheduler.zig");
 const Fiber = Scheduler.Fiber;
 
-/// Protects the queue, and the home and cancel state of the tasks in it. Never
-/// held together with another lock.
+/// Protects the queue, and the home and cancel state of offered tasks. It may be
+/// locked while holding the lock of a group, but not the other way around.
 mutex: Io.Mutex = .init,
 queue: Scheduler.Queue = .{},
 /// Changes under the lock.
@@ -50,7 +50,7 @@ fn add(o: *Offers, blocking: Io, list: Scheduler.Queue, count: usize) void {
 
 /// Offers a task that is ready to start. It may be gone afterwards.
 pub fn offer(s: *Scheduler, f: *Fiber) void {
-    f.state = .offered;
+    std.debug.assert(f.offered);
     addOne(s, f);
     summon(s);
 }
@@ -61,63 +61,77 @@ fn addOne(s: *Scheduler, f: *Fiber) void {
     s.offers.add(s.runtime.blocking, list, 1);
 }
 
-/// The oldest one that is to run here, now. If this worker has more tasks than
-/// another one, that is offered the task first. Tasks that only compute end before
-/// it comes to that, and those that wait are spread while they can still move.
+/// Decides where an offered task runs, with the lock of its home, after it was
+/// taken from the queue. If this worker has more tasks than another one, that is
+/// offered it first. Tasks that only compute end before it comes to that, and
+/// those that wait are spread while they can still move.
+///
+/// The other worker may be busy with a long computation, so it does not have to
+/// run the task: any worker can take it, also this one if it has nothing else to
+/// do. Whoever does keeps it.
+fn choose(s: *Scheduler, f: *Fiber) *Scheduler {
+    const task: *Scheduler.Task = .of(f);
+    const home = if (task.sent) s else s.place();
+    if (home == s) {
+        f.offered = false;
+        f.state = .ready;
+        s.addLoad(1);
+    } else task.sent = true;
+    f.moveTo(home);
+    return home;
+}
+
+fn send(s: *Scheduler, home: *Scheduler, f: *Fiber) void {
+    addOne(home, f);
+    if (!home.mailbox.wake()) summon(s);
+}
+
+/// The oldest one that is to run here. The caller has to run it at once:
+/// otherwise it could be stuck behind another one that computes for a long time.
 pub fn pop(s: *Scheduler) ?*Fiber {
     const o = &s.offers;
     const blocking = s.runtime.blocking;
     while (!o.isEmpty()) {
-        const f = f: {
+        const f, const home = taken: {
             o.mutex.lockUncancelable(blocking);
             defer o.mutex.unlock(blocking);
             const f = o.queue.pop() orelse return null;
             o.len.store(o.len.load(.monotonic) - 1, .monotonic);
-            // Not offered anymore, so it stays unless it is sent away below.
-            f.state = .ready;
-            break :f f;
+            break :taken .{ f, choose(s, f) };
         };
-        const task: *Scheduler.Task = .of(f);
-        const home = if (task.sent) s else s.place();
-        if (home == s) {
-            s.addLoad(1);
-            return f;
-        }
-        // The other worker may be busy with a long computation, so it does not have
-        // to run the task: any worker can take it, also this one if it has nothing
-        // else to do. Whoever does keeps it.
-        task.sent = true;
-        f.state = .offered;
-        f.moveTo(home);
-        addOne(home, f);
-        if (!home.mailbox.wake()) summon(s);
+        if (home == s) return f;
+        send(s, home, f);
     }
     return null;
 }
 
-/// Moves half of the offers of another worker to this one.
-fn take(s: *Scheduler, from: *Scheduler) bool {
+/// Moves half of the offers of another worker to this one. Returns one of them
+/// to run at once. That one is settled right away, so that workers cannot take it
+/// from each other forever.
+fn take(s: *Scheduler, from: *Scheduler) ?*Fiber {
     const blocking = s.runtime.blocking;
     const o = &from.offers;
-    var list: Scheduler.Queue = .{};
+    var rest: Scheduler.Queue = .{};
     var count: usize = 0;
-    {
-        if (!o.mutex.tryLock()) return false;
+    const f, const home = taken: {
+        if (!o.mutex.tryLock()) return null;
         defer o.mutex.unlock(blocking);
+        const f = o.queue.pop() orelse return null;
         const len = o.len.load(.monotonic);
         const wanted = @min(len - len / 2, max_taken);
+        count = 1;
         while (count < wanted) : (count += 1) {
-            const f = o.queue.pop().?;
-            f.moveTo(s);
-            list.push(f);
+            const other = o.queue.pop().?;
+            other.moveTo(s);
+            rest.push(other);
         }
         o.len.store(len - count, .monotonic);
-    }
-    if (count == 0) return false;
-    // None is bound to this worker before `pop`, which runs it at once. Otherwise
-    // it could be stuck behind another one that computes for a long time.
-    s.offers.add(blocking, list, count);
-    return true;
+        break :taken .{ f, choose(s, f) };
+    };
+    if (count > 1) s.offers.add(blocking, rest, count - 1);
+    if (home == s) return f;
+    send(s, home, f);
+    return pop(s);
 }
 
 /// Whether any worker has tasks to offer. To be called after the announcement
@@ -130,14 +144,15 @@ pub fn exist(rt: *Runtime) bool {
     return false;
 }
 
-/// Looks for something to do at the other workers, after a sleep.
-pub fn search(s: *Scheduler, summoned: bool) void {
+/// Looks for something to do at the other workers, after a sleep. The caller has
+/// to run it at once.
+pub fn search(s: *Scheduler, summoned: bool) ?*Fiber {
     const rt = s.runtime;
-    if (!summoned and s.hasReady()) return;
-    if (!rt.complete.load(.seq_cst)) return;
+    if (!summoned and s.hasReady()) return null;
+    if (!rt.complete.load(.seq_cst)) return null;
     const n = rt.workers.len + 1;
     var round: usize = 0;
-    const found = found: while (true) : (round += 1) {
+    const found: ?*Fiber = found: while (true) : (round += 1) {
         var reserved = false;
         const start = s.randomWorker();
         for (0..n) |i| {
@@ -147,17 +162,19 @@ pub fn search(s: *Scheduler, summoned: bool) void {
                 reserved = true;
                 continue;
             }
-            if (take(s, other)) break :found true;
+            if (take(s, other)) |f| break :found f;
         }
         // The rest is for others to deal with if there is something to do here.
-        if (s.hasReady() or s.mailbox.isPending()) break false;
-        if (!reserved and (!summoned or round + 1 >= summoned_rounds)) break false;
+        if (s.hasReady() or s.mailbox.isPending()) break null;
+        if (!reserved and (!summoned or round + 1 >= summoned_rounds)) break null;
         std.atomic.spinLoopHint();
     };
     if (summoned) _ = rt.searching.fetchSub(1, .seq_cst);
     // Workers that made offers during the search relied on it. This one sees them
-    // before it sleeps, but it may have other things to do first.
-    if ((found or s.hasReady()) and exist(rt)) summon(s);
+    // before it sleeps, but may have other things to do first, also because of
+    // messages that have not been looked at.
+    if ((summoned or found != null) and exist(rt)) summon(s);
+    return found;
 }
 
 /// Wakes a worker, so that it searches, unless one is searching already. To be

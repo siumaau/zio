@@ -28,8 +28,8 @@
 //! 11. Every task that was spawned runs, even if it was canceled before.
 //! 12. A fiber stays on its thread, and from the start of the task to its end,
 //!    only this one accesses it. Exceptions are `Task.awaiter`, which is atomic,
-//!    and what `runtime.groupLock` protects. Before the start, the task belongs to
-//!    its creator, and after `publishEnd` to its awaiter.
+//!    and what `runtime.groupLock` protects. Before that, the lock
+//!    of `Offers` protects it, and after `publishEnd` it belongs to its awaiter.
 const Scheduler = @This();
 
 const std = @import("std");
@@ -131,6 +131,8 @@ pub fn isCurrent(s: *const Scheduler) bool {
 pub const Fiber = struct {
     /// Runs it from beginning to end. Changes only while it is `offered`.
     home: *Scheduler,
+    /// Any worker may still take it. See `Offers`, whose lock protects this.
+    offered: bool = false,
     context: Context = undefined,
     state: State = .parked,
     next: ?*Fiber = null,
@@ -144,7 +146,7 @@ pub const Fiber = struct {
     futex_address: usize = 0,
     futex_waits: u32 = 0,
 
-    const State = enum { running, ready, parked, finished, offered };
+    const State = enum { running, ready, parked, finished };
 
     pub const Cancel = struct {
         requested: bool = false,
@@ -171,12 +173,6 @@ pub const Fiber = struct {
 
     pub fn shouldCancel(f: *const Fiber) bool {
         return f.cancel.isDue();
-    }
-
-    /// For others than the task itself. It can be out of date at once, but is
-    /// always a worker that knows a later one if it is not the last.
-    fn lastHome(f: *const Fiber) *Scheduler {
-        return @atomicLoad(*Scheduler, &f.home, .acquire);
     }
 
     /// For `Offers`, with the lock of the previous home.
@@ -254,12 +250,9 @@ fn afterSwitch(s: *Scheduler) void {
     // Whoever waits for the group may go on to `Runtime.deinit`, so everything
     // but the stack, which stays here, has to be settled before.
     _ = s.addLive(-1);
-    s.leaveGroup(task, group);
-}
-
-fn leaveGroup(s: *Scheduler, task: *Task, group: *Io.Group) void {
     const stack = task.stack;
-    if (Group.remove(s, group, &task.member)) s.stacks.release(stack);
+    Group.remove(s, group, &task.member);
+    s.stacks.release(stack);
 }
 
 fn nextReady(s: *Scheduler) *Fiber {
@@ -274,7 +267,10 @@ fn nextReady(s: *Scheduler) *Fiber {
             return f;
         }
         const summoned = s.mailbox.sleep(s);
-        Offers.search(s, summoned);
+        if (Offers.search(s, summoned)) |f| {
+            s.switches += 1;
+            return f;
+        }
     }
 }
 
@@ -321,42 +317,39 @@ pub fn recancel(s: *Scheduler) void {
 /// Cancels the task that `f` was made for. The caller is the only one who can
 /// release it. It may belong to another thread.
 pub fn requestCancel(s: *Scheduler, f: *Fiber) void {
-    if (s.cancelHere(f, &f.own_cancel, null) != .moved) return;
+    const home = settledHome(s.runtime, f) orelse return;
+    if (home == s) return s.requestCancelOf(f, &f.own_cancel);
     const Request = struct {
         message: Mailbox.Message = .{ .run = receive },
         target: *Fiber,
         join: Join,
 
-        fn receive(message: *Mailbox.Message, home: *Scheduler) void {
+        fn receive(message: *Mailbox.Message, _: *Scheduler) void {
             const r: *@This() = @fieldParentPtr("message", message);
-            if (home.cancelHere(r.target, &r.target.own_cancel, null) == .moved)
-                return r.target.lastHome().mailbox.post(message);
+            r.target.home.requestCancelOf(r.target, &r.target.own_cancel);
             r.join.deliver();
         }
     };
     var request: Request = .{ .target = f, .join = .{ .fiber = s.current } };
-    f.lastHome().mailbox.post(&request.message);
+    home.mailbox.post(&request.message);
     request.join.wait(s);
 }
 
-/// Cancels one of the tasks that run on `f` if that belongs to this thread. Then
-/// it sets `arrived`. A task that was only `offered` may be gone afterwards.
-fn cancelHere(s: *Scheduler, f: *Fiber, target: *Fiber.Cancel, arrived: ?*bool) enum { moved, offered, started } {
-    if (f.lastHome() != s) return .moved;
-    if (s.runtime.isParallel()) {
-        const blocking = s.runtime.blocking;
-        s.offers.mutex.lockUncancelable(blocking);
-        defer s.offers.mutex.unlock(blocking);
+/// The worker that runs the task, from any thread. If that is still open, requests
+/// to cancel the task and returns null. Then nothing has to be interrupted, and
+/// nobody has to be told, who might be busy with something else.
+fn settledHome(rt: *Runtime, f: *Fiber) ?*Scheduler {
+    if (!rt.isParallel()) return f.home;
+    while (true) {
+        const home = @atomicLoad(*Scheduler, &f.home, .acquire);
+        home.offers.mutex.lockUncancelable(rt.blocking);
+        defer home.offers.mutex.unlock(rt.blocking);
         // Somebody may have taken it before the lock.
-        if (f.lastHome() != s) return .moved;
-        if (arrived) |a| a.* = true;
-        if (f.state == .offered) {
-            target.requested = true;
-            return .offered;
-        }
+        if (@atomicLoad(*Scheduler, &f.home, .monotonic) != home) continue;
+        if (!f.offered) return home;
+        f.own_cancel.requested = true;
+        return null;
     }
-    s.requestCancelOf(f, target);
-    return .started;
 }
 
 /// Cancels one of the tasks that run on `f`, and with it those it runs inline,
@@ -587,6 +580,7 @@ pub fn launch(s: *Scheduler, task: *Task) void {
 /// Like `launch`, but the task runs on this thread in any case.
 pub fn launchHere(s: *Scheduler, task: *Task) void {
     assert(task.fiber.home == s);
+    task.fiber.offered = false;
     s.addLoad(1);
     s.wake(&task.fiber);
 }
@@ -619,7 +613,7 @@ pub fn create(
     @memcpy(context_copy, context);
     const task: *Task = @ptrFromInt(task_address);
     task.* = .{
-        .fiber = .{ .home = home, .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
+        .fiber = .{ .home = home, .offered = s.runtime.isParallel() and s.runtime.placement != .scattered, .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
         .stack = stack,
         .start = start,
         .context = context_copy,
@@ -696,8 +690,7 @@ pub const Inline = struct {
 
     pub fn end(scope: *Inline, s: *Scheduler) void {
         if (scope.group) |g| {
-            const removed = Group.remove(s, g, &scope.member);
-            assert(removed); // this fiber started long ago
+            Group.remove(s, g, &scope.member);
         }
         s.current.cancel = scope.cancel.outer.?;
     }
@@ -732,19 +725,11 @@ pub const Group = struct {
         posted: bool = false,
         /// It has arrived. For the thread of the fiber.
         arrived: bool = false,
-        /// The task has ended before that.
-        ended: bool = false,
 
         fn receiveCancel(message: *Mailbox.Message, s: *Scheduler) void {
             const member: *Member = @fieldParentPtr("cancel_message", message);
-            switch (s.cancelHere(member.fiber, member.cancel, &member.arrived)) {
-                .moved => member.fiber.lastHome().mailbox.post(message),
-                .offered => {},
-                .started => if (member.ended) {
-                    const task: *Task = @alignCast(@fieldParentPtr("member", member));
-                    s.leaveGroup(task, task.group.?);
-                },
-            }
+            member.arrived = true;
+            s.requestCancelOf(member.fiber, member.cancel);
         }
     };
 
@@ -780,20 +765,16 @@ pub const Group = struct {
     }
 
     /// On the thread of the member, which has ended. `member` may be released
-    /// afterwards, unless this returns false. Then `receiveCancel` has to do it.
-    fn remove(s: *Scheduler, group: *Io.Group, member: *Member) bool {
+    /// afterwards.
+    fn remove(s: *Scheduler, group: *Io.Group, member: *Member) void {
         const rt = s.runtime;
         lock(rt, group);
         if (member.posted and !member.arrived) {
             // The message is part of the member. It is in the mailbox of this
-            // thread, or in that of one where the task was before it started.
+            // thread, and there will not be another one.
             unlock(rt, group);
             s.mailbox.drain(s);
-            if (!member.arrived) {
-                assert(member.cancel == &member.fiber.own_cancel); // not inline
-                member.ended = true;
-                return false;
-            }
+            assert(member.arrived);
             lock(rt, group);
         }
         if (member.next) |next| next.previous = member.previous;
@@ -808,10 +789,9 @@ pub const Group = struct {
             group.token.store(null, .release);
             unlock(rt, group);
             if (awaiter) |j| j.deliver();
-            return true;
+            return;
         }
         unlock(rt, group);
-        return true;
     }
 
     fn cancelMembers(s: *Scheduler, group: *Io.Group) void {
@@ -826,8 +806,9 @@ pub const Group = struct {
             if (rt.isParallel()) {
                 // Not a call, even if it is on this thread: it may cancel
                 // another group, whose lock must not be taken now.
+                const home = settledHome(rt, member.fiber) orelse continue;
                 member.posted = true;
-                member.fiber.lastHome().mailbox.post(&member.cancel_message);
+                home.mailbox.post(&member.cancel_message);
             } else s.requestCancelOf(member.fiber, member.cancel);
         }
     }

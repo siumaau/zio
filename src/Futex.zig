@@ -41,7 +41,7 @@ const Bucket = struct {
     /// Changed at any time, but incremented under the lock.
     kernel_waiters: std.atomic.Value(u32) = .init(0),
     /// Decides whether fibers or waiters in the kernel are woken first. By
-    /// chance, so that no order of wakes makes either kind starve.
+    /// chance, so that a regular order of wakes does not make either kind starve.
     random: u32 = 0,
     head: ?*Waiter = null,
     tail: ?*Waiter = null,

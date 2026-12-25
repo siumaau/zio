@@ -298,10 +298,14 @@ const Remote = struct {
 /// A batch may be passed on to a task on another worker. Its operations move
 /// along.
 fn adopt(rt: *Runtime, batch: *Io.Batch) void {
-    const state = State.find(batch) orelse return;
-    if (state.scheduler == rt.current()) return;
+    if (!isElsewhere(rt, batch)) return;
     withdraw(rt.current(), batch, .requeue);
     State.trim(rt, batch);
+}
+
+fn isElsewhere(rt: *Runtime, batch: *Io.Batch) bool {
+    const state = State.find(batch) orelse return false;
+    return state.scheduler != rt.current();
 }
 
 /// Takes every pending operation back from the kernel.
@@ -412,9 +416,11 @@ pub fn awaitConcurrent(
         return foreign_batch.wait(rt, batch, timeout);
     }
     if (try checkCancel(rt, batch)) return;
+    // Taking it over can last a while, and that counts.
+    const limit = if (isElsewhere(rt, batch)) timeout.toDeadline(rt.io()) else timeout;
     adopt(rt, batch);
     start(rt, batch) catch return error.ConcurrencyUnavailable;
-    return wait(rt, batch, timeout);
+    return wait(rt, batch, limit);
 }
 
 pub fn cancel(userdata: ?*anyopaque, batch: *Io.Batch) void {
