@@ -5,8 +5,10 @@ fibers on one thread, and waiting is done by io_uring. It has no dependencies
 and no API of its own: code written against `std.Io` runs on it unchanged, within the limits
 below.
 
-Status: experimental. The name is provisional, since
-[another project](https://github.com/lalinsky/zio) has it already.
+Status: experimental. Not to be confused with
+[lalinsky/zio](https://github.com/lalinsky/zio), which has the same name. Zig
+tells the packages apart by their fingerprint, and a program can use both. See
+the [comparison](docs/COMPARISON.md) with it and others.
 
 ## Use
 
@@ -31,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
 * Zig 0.17.1. `std.Io` changes between releases.
 * Linux 6.7 or later with io_uring enabled. Many container sandboxes disable
   it, and then `init` returns `error.PermissionDenied`.
-* x86_64. The code compiles for aarch64, but has never run there.
+* x86_64 or aarch64.
 
 ## What to know
 

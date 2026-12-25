@@ -1,0 +1,18 @@
+.{
+    .name = .zio_compare,
+    .version = "0.0.0",
+    .fingerprint = 0x7581ec1d3809210b,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zio = .{ .path = ".." },
+        .lalinsky_zio = .{
+            .url = "git+https://github.com/lalinsky/zio#15801c16afac87810e3cecdcbf89214add5adacb",
+            .hash = "zio-0.20.1-xHbVVBqTMgDmUEc0TfS0SAkY9kadqHayF8fE7qbVfd6p",
+        },
+        .reactor = .{
+            .url = "git+https://github.com/pedronaugusto/reactor#adf08ab6187cdf085d0649122b99f6e178316e5e",
+            .hash = "reactor-0.10.4-MjQ-WAPpGgDPBR5NUTsbZzEwlPr_jEqvgOvvrIw_Cjg_",
+        },
+    },
+    .paths = .{""},
+}

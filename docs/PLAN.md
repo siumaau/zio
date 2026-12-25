@@ -1,10 +1,10 @@
 # Plan: an evented `std.Io` for Zig
 
 Status: M0 to M6 are implemented and reviewed. The upstream suite passed 1000
-times each in Debug and ReleaseSafe. CI passes on Linux 7.0. Not done: any run on
-aarch64, and the comparison with other runtimes. Where the code differs from the
-first proposal, this text was updated.
-Baseline: Zig 0.17.1, Linux x86_64. std paths are relative to `lib/std`.
+times each in Debug and ReleaseSafe. CI passes on Linux 7.0, on x86_64
+and aarch64. Where the code differs from the first proposal, this text was
+updated.
+Baseline: Zig 0.17.1, Linux on x86_64 and aarch64. std paths are relative to `lib/std`.
 
 ## Goal
 
@@ -98,11 +98,11 @@ again. The upstream test happens to pass without this on ext4, but not on tmpfs.
 | M6 | 0.1 | Fault injection and a cancel sweep pass. The suite passes 1000 times in Debug and ReleaseSafe with zero leaks. License audit done. |
 
 Alongside M1, without blocking it: run the same suite against lalinsky/zio and
-reactor in a sandbox. The results show where a new runtime adds value. This has
-not been done.
+reactor in a sandbox. The results show where a new runtime adds value. See
+[COMPARISON.md](COMPARISON.md).
 
 After 0.1: several workers with pinned fibers, a user-space futex table, an
-epoll fallback, aarch64 as a supported target.
+epoll fallback.
 
 ## Risks
 
@@ -121,6 +121,6 @@ epoll fallback, aarch64 as a supported target.
 | Question | Default |
 |---|---|
 | Build our own, or adopt an existing runtime? | Build our own. |
-| Project name? | Rename before the first public release; `zio` is taken. |
+| Project name? | `zio`, like lalinsky/zio. Zig tells packages apart by their fingerprint. |
 | Minimum kernel? | Linux 6.7. An older target changes the futex design. |
 | Main workload? | Network services with some file work. |

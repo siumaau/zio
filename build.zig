@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
 
     const fmt = b.addFmt(.{
         .paths = &.{
-            b.path("build.zig"), b.path("examples"), b.path("src"), b.path("tests"), b.path("tools"),
+            b.path("build.zig"), b.path("compare"), b.path("examples"), b.path("src"), b.path("tests"), b.path("tools"),
         },
         .exclude_paths = &.{b.path("tests/upstream")},
         .check = true,
