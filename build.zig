@@ -118,6 +118,25 @@ pub fn build(b: *std.Build) void {
     lifecycle_step.dependOn(&run_lifecycle.step);
     test_step.dependOn(lifecycle_step);
 
+    const soak = b.addExecutable(.{
+        .name = "soak",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/soak.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zio", .module = zio }},
+        }),
+    });
+    const run_soak = b.addRunArtifact(soak);
+    run_soak.addPassthruArgs();
+    run_soak.has_side_effects = true;
+    b.step("soak", "Run an HTTP service with good and bad clients").dependOn(&run_soak.step);
+
+    // To run them elsewhere. See tools/kernel.sh.
+    const install_step = b.step("install-tests", "Install the test programs without running them");
+    for ([_]*std.Build.Step.Compile{ soak, lifecycle, own.producer.?, upstream.producer.? }) |program|
+        install_step.dependOn(&b.addInstallArtifact(program, .{}).step);
+
     // The harness has to work on known ground, and to notice trouble.
     const harness_step = b.step("test-harness", "Test the test harness");
     harness_step.dependOn(&suite.upstream(.threaded, "tests/upstream.manifest").step);

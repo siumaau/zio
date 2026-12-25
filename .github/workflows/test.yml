@@ -25,3 +25,5 @@ jobs:
       # File reads take another path in the kernel there.
       - run: zig build test-own -Doptimize=${{ matrix.optimize }} -- --cwd=/dev/shm
       - run: zig build test-lifecycle -Doptimize=${{ matrix.optimize }} -Diterations=100000
+      - run: zig build soak -Doptimize=${{ matrix.optimize }} -- --seconds=20
+      - run: zig build soak -Doptimize=${{ matrix.optimize }} -- --seconds=20 --workers=4

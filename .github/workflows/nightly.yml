@@ -1,0 +1,62 @@
+name: nightly
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  soak:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        workers: [1, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test-lifecycle -Doptimize=safe -Diterations=2000000 -Dseed=${{ github.run_id }}
+      - run: zig build test-own test-upstream -Doptimize=safe -Dworkers=${{ matrix.workers }} -Dplacement=balanced -- --repeat=20
+      - run: zig build soak -Doptimize=safe -- --seconds=3600 --report=300 --workers=${{ matrix.workers }} --seed=${{ github.run_id }}
+
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest that is supported, long-term ones, and a recent one
+        version: [v6.7, v6.12.123, v6.18.71, v7.4]
+    env:
+      MEMORY: 4096
+      PROCESSORS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/cache@v4
+        with:
+          path: ~/kernels
+          key: kernel-${{ matrix.version }}
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 busybox-static cpio
+          sudo chmod 666 /dev/kvm
+      - run: |
+          for workers in 1 4; do
+            zig build install-tests -Doptimize=safe -Dcpu=x86_64_v2 -Dworkers=$workers -Dplacement=balanced -p out/$workers
+          done
+      - run: |
+          tools/kernel.sh ~/kernels ${{ matrix.version }} out/1/bin/* tests/upstream.manifest -- '
+            ./own-zio --timeout=60 && ./upstream-zio --manifest=upstream.manifest --timeout=60 &&
+            ./lifecycle 8 200000 ${{ github.run_id }} && ./soak --seconds=240 --report=60 --seed=${{ github.run_id }}'
+      - run: |
+          tools/kernel.sh ~/kernels ${{ matrix.version }} out/4/bin/* tests/{upstream,parallel}.manifest -- '
+            ./own-zio --exceptions=parallel.manifest --timeout=60 &&
+            ./upstream-zio --manifest=upstream.manifest --timeout=60 &&
+            ./soak --seconds=240 --report=60 --workers=4 --seed=${{ github.run_id }}'

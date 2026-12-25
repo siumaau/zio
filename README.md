@@ -82,12 +82,25 @@ pub fn main(init: std.process.Init) !void {
 | `test-lifecycle` | Data, cancel requests and deadlines racing one another, with stacks and descriptors reused at once. `-Diterations`, `-Dentries`, `-Dseed` |
 | `test-fatal` | Mistakes that must stop the program. |
 | `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it, or with `-Dplacement=balanced` where it would in a program. |
+| `soak` | An HTTP service made of `std.http`, with clients that check every byte, stall, hang up, send garbage or are canceled, and a server that is shut down under load. Not part of `test`. `-- --seconds=`, `--workers=`, `--clients=`, `--seed=` |
 | `test-harness` | Whether the above would notice: known good and known bad subjects. |
 
 Each test runs in a process of its own, which must not hang, leak memory or
 leave descriptors open. An unexpected skip is a failure. Arguments for the
 runner go after `--`: `--filter=`, `--repeat=`, `--timeout=`, `--jobs=`,
 `--cwd=`.
+
+Every night the tests run on Linux 6.7, 6.12, 6.18 and 7.4 in virtual machines
+([tools/kernel.sh](tools/kernel.sh)), and the HTTP service for an hour, with a new
+seed each time.
+
+## Known problems in std
+
+* `std.http.Client` of Zig 0.17.1 keeps a connection for reuse although sending a
+  request on it failed or was canceled halfway. The next request on it then gets
+  a wrong answer. This happens with every `Io`. Before `Request.deinit`, set
+  `request.connection.?.closing = true` if anything went wrong. `Client.fetch`
+  does not do that, so do not cancel it if the client is used again.
 
 ## License
 

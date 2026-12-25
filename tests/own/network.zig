@@ -392,8 +392,14 @@ test "a lookup that is canceled before it starts closes the queue" {
     var lookup = try io.concurrent(net.HostName.lookup, .{
         try net.HostName.init("localhost"), io, &results, .{ .port = 80 },
     });
-    try expectError(error.Canceled, lookup.cancel(io));
-    try expectError(error.Closed, results.getOne(io));
+    if (lookup.cancel(io)) |_| {
+        // Another worker can be faster.
+        try std.testing.expect(@import("backend").workers != 1);
+        while (results.getOne(io)) |_| {} else |err| try expectEqual(error.Closed, err);
+    } else |err| {
+        try expectEqual(error.Canceled, err);
+        try expectError(error.Closed, results.getOne(io));
+    }
 }
 
 test "names of this host" {

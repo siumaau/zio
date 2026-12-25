@@ -402,7 +402,15 @@ test "the limit on tasks holds for all workers together" {
             // Fewer if attempts that fail count for a moment. Each of the four that
             // was awaited makes room for another one, except for the last.
             try expect(peak.load(.monotonic) <= 20 - 1);
-            try expect(peak.load(.monotonic) > 8);
+
+            // All of the room can be used.
+            var stop: Io.Event = .unset;
+            var group: Io.Group = .init;
+            var count: usize = 0;
+            while (group.concurrent(io, Io.Event.waitUncancelable, .{ &stop, io })) |_| count += 1 else |_| {}
+            try expectEqual(20, count);
+            stop.set(io);
+            try group.await(io);
             try expectEqual(0, rt.live.load(.monotonic));
             for (0..4) |i| try expectEqual(0, rt.schedulerAt(i).load.load(.monotonic));
         }
