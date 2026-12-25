@@ -54,12 +54,8 @@ pub fn isAsleep(mailbox: *const Mailbox) bool {
     return mailbox.state.load(.seq_cst) == .asleep;
 }
 
-/// From any thread. Returns false if the scheduler is not asleep.
-pub fn wake(mailbox: *Mailbox) bool {
-    return mailbox.rouse(.awake);
-}
-
-/// Like `wake`, but it also searches for tasks. See `Offers`.
+/// From any thread. Wakes the scheduler, so that it searches for tasks. See
+/// `Offers`. Returns false if it is not asleep.
 pub fn summon(mailbox: *Mailbox) bool {
     return mailbox.rouse(.summoned);
 }

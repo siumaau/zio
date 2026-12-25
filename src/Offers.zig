@@ -3,7 +3,8 @@
 //!
 //! Waking a thread takes longer than a small task, so the worker with the tasks
 //! does not wake one for each. It summons a single other worker, and not even that
-//! while one that was summoned is still searching. A worker that found several
+//! while one that was summoned is still searching, unless it sends a task to a
+//! certain one. A worker that found several
 //! tasks summons the next. This is how the scheduler of Go does it.
 //!
 //! A worker that sees offers does not go to sleep, but searches until it has some
@@ -83,7 +84,12 @@ fn choose(s: *Scheduler, f: *Fiber) *Scheduler {
 
 fn send(s: *Scheduler, home: *Scheduler, f: *Fiber) void {
     addOne(home, f);
-    if (!home.mailbox.wake()) summon(s);
+    // Not just woken: it may have other things to do, and then has to summon the
+    // next one.
+    _ = s.runtime.searching.fetchAdd(1, .seq_cst);
+    if (home.mailbox.summon()) return;
+    _ = s.runtime.searching.fetchSub(1, .seq_cst);
+    summon(s);
 }
 
 /// The oldest one that is to run here. The caller has to run it at once:
@@ -152,7 +158,8 @@ pub fn search(s: *Scheduler, summoned: bool) ?*Fiber {
     if (!rt.complete.load(.seq_cst)) return null;
     const n = rt.workers.len + 1;
     var round: usize = 0;
-    const found: ?*Fiber = found: while (true) : (round += 1) {
+    // It may have been summoned because of an offer that was sent here.
+    const found: ?*Fiber = pop(s) orelse found: while (true) : (round += 1) {
         var reserved = false;
         const start = s.randomWorker();
         for (0..n) |i| {

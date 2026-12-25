@@ -344,8 +344,9 @@ fn settledHome(rt: *Runtime, f: *Fiber) ?*Scheduler {
         const home = @atomicLoad(*Scheduler, &f.home, .acquire);
         home.offers.mutex.lockUncancelable(rt.blocking);
         defer home.offers.mutex.unlock(rt.blocking);
-        // Somebody may have taken it before the lock.
-        if (@atomicLoad(*Scheduler, &f.home, .monotonic) != home) continue;
+        // Somebody may have taken it before the lock. It may even be back, which was
+        // settled with the lock of another worker, hence `.acquire`.
+        if (@atomicLoad(*Scheduler, &f.home, .acquire) != home) continue;
         if (!f.offered) return home;
         f.own_cancel.requested = true;
         return null;
