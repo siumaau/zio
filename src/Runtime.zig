@@ -34,8 +34,9 @@ pub const Options = struct {
     /// when it is first used. Overflow hits a guard region and is fatal.
     stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
     /// How many stacks of finished tasks to keep for reuse. They keep the
-    /// memory that was committed.
-    cached_stacks: usize = 64,
+    /// memory that was committed, usually a few pages each. Mapping a stack
+    /// anew takes far longer than starting a task on a cached one.
+    cached_stacks: usize = 1024,
     /// Beyond this number of tasks `Io.async` runs its function at once and
     /// `Io.concurrent` returns `error.ConcurrencyUnavailable`.
     max_tasks: usize = 1 << 14,
