@@ -172,8 +172,20 @@ fn switchFrom(s: *Scheduler, self: *Fiber) void {
     next.state = .running;
     if (next == self) return;
     s.current = next;
-    _ = Io.fiber.contextSwitch(&.{ .old = &self.context, .new = &next.context });
+    contextSwitch(&self.context, &next.context);
     s.afterSwitch();
+}
+
+inline fn contextSwitch(old: *Io.fiber.Context, new: *Io.fiber.Context) void {
+    // `Io.fiber.contextSwitch` of Zig 0.17.1 does not tell the compiler that
+    // x18 changes, which is an ordinary register on Linux. Callers of a
+    // function do not expect it to be preserved.
+    const mode: std.lang.CallModifier = if (builtin.cpu.arch == .aarch64) .never_inline else .always_inline;
+    @call(mode, switchTo, .{ old, new });
+}
+
+fn switchTo(old: *Io.fiber.Context, new: *Io.fiber.Context) void {
+    _ = Io.fiber.contextSwitch(&.{ .old = old, .new = new });
 }
 
 fn afterSwitch(s: *Scheduler) void {
@@ -419,7 +431,7 @@ fn switchAwayForever(s: *Scheduler, task: *Task, stack: enum { release, keep }) 
     s.current = next;
     // Set only now: looking for a ready fiber runs on this stack.
     if (stack == .release) s.dead = task;
-    _ = Io.fiber.contextSwitch(&.{ .old = &task.fiber.context, .new = &next.context });
+    contextSwitch(&task.fiber.context, &next.context);
     unreachable; // a finished fiber was resumed
 }
 
