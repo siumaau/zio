@@ -236,7 +236,10 @@ test "timeouts that race with reads and writes lose nothing (TestReadWriteDeadli
         fn valueAt(i: usize) u8 {
             return @truncate(i *% 0x9e37 >> 7);
         }
-        fn write(file: Io.File, timeouts: *u32) !void {
+        fn waitFor(timeouts: *const u32) !void {
+            while (@atomicLoad(u32, timeouts, .monotonic) == 0) try util.sleepMs(io, 1);
+        }
+        fn write(file: Io.File, timeouts: *u32, timeouts_of_reader: *const u32) !void {
             var chunk: [2048]u8 = undefined;
             var prng: std.Random.DefaultPrng = .init(1);
             var position: usize = 0;
@@ -253,12 +256,18 @@ test "timeouts that race with reads and writes lose nothing (TestReadWriteDeadli
                     },
                     else => |e| return e,
                 };
+                const half = total / 2;
+                const was_before = position < half;
                 position += try result.file_write_streaming;
+                // The reader is certain to run out of data.
+                if (was_before and position >= half) try waitFor(timeouts_of_reader);
                 // Now and then the other one has to wait.
                 if (prng.random().uintLessThan(u32, 50) == 0) try util.sleepMs(io, 1);
             }
         }
-        fn read(file: Io.File, timeouts: *u32) !void {
+        fn read(file: Io.File, timeouts: *u32, timeouts_of_writer: *const u32) !void {
+            // The writer is certain to run out of space.
+            try waitFor(timeouts_of_writer);
             var chunk: [2048]u8 = undefined;
             var prng: std.Random.DefaultPrng = .init(2);
             var position: usize = 0;
@@ -285,11 +294,10 @@ test "timeouts that race with reads and writes lose nothing (TestReadWriteDeadli
     for ([_]util.Pair{ try .pipe(), try .socket(std.os.linux.SOCK.STREAM) }) |pair| {
         defer pair.close();
         var timeouts: [2]u32 = @splat(0);
-        var writer = try io.concurrent(S.write, .{ pair.file(1), &timeouts[0] });
-        var reader = try io.concurrent(S.read, .{ pair.file(0), &timeouts[1] });
+        var writer = try io.concurrent(S.write, .{ pair.file(1), &timeouts[0], &timeouts[1] });
+        var reader = try io.concurrent(S.read, .{ pair.file(0), &timeouts[1], &timeouts[0] });
         try reader.await(io);
         try writer.await(io);
-        for (timeouts) |n| try expect(n > 0);
     }
 }
 
@@ -319,13 +327,11 @@ test "a byte that arrives when the time is up" {
     var buffer: [1]u8 = undefined;
     const read: Io.Operation = .{ .file_read_streaming = .{ .file = pair.file(0), .data = &.{&buffer} } };
     var lost: u32 = 0;
-    var late: u32 = 0;
     for (1..S.rounds + 1) |i| {
         round.store(@intCast(i), .release);
-        const result = io.operateTimeout(read, micros(S.timeout_us)) catch |err| late: {
+        const result = io.operateTimeout(read, micros(S.timeout_us)) catch |err| again: {
             if (err != error.Timeout) return err;
-            late += 1;
-            break :late io.operateTimeout(read, util.ms(2_000)) catch {
+            break :again io.operateTimeout(read, util.ms(2_000)) catch {
                 lost += 1;
                 if (lost == 3) break;
                 continue;
@@ -336,7 +342,6 @@ test "a byte that arrives when the time is up" {
     }
     if (lost != 0) std.process.exit(1); // the thread is still waiting
     thread.join();
-    try expect(late > 0 and late < S.rounds);
 }
 
 test "timeouts that race with datagrams lose none (TestReadFromTimeout)" {

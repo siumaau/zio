@@ -91,5 +91,5 @@ runner go after `--`: `--filter=`, `--repeat=`, `--timeout=`, `--jobs=`,
 
 ## License
 
-Apache-2.0. Some of the tests come from other projects under the MIT license, see
-[NOTICE](NOTICE).
+Apache-2.0. Some of the tests come from other projects under the MIT and BSD
+licenses, see [NOTICE](NOTICE).
