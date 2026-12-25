@@ -593,8 +593,8 @@ test "listening for other threads after a completion was reaped early" {
     var future = try io.concurrent(S.wait, .{&other});
     try util.sleepMs(io, 1);
     // As if a thread were late to announce waiters that were found already
-    _ = scheduler.futex.signal.fetchAdd(1, .release);
-    _ = linux.futex_3arg(&scheduler.futex.signal.raw, .{ .cmd = .WAKE, .private = true }, 1);
+    _ = scheduler.mailbox.signal.fetchAdd(1, .release);
+    _ = linux.futex_3arg(&scheduler.mailbox.signal.raw, .{ .cmd = .WAKE, .private = true }, 1);
     // The next look at the ring happens although nothing is ready.
     scheduler.switches = std.math.maxInt(u32);
     var word: u32 = 0;

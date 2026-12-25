@@ -29,7 +29,7 @@ const Injector = struct {
     pub fn call(comptime name: []const u8, args: anytype) forward.Result(name) {
         const scheduler = &backend.runtime.scheduler;
         // Threads of `Io.Threaded` do not come through here.
-        std.debug.assert(scheduler.isOwner());
+        std.debug.assert(scheduler.isCurrent());
         calls += 1;
         if (calls == cancel_at) if (target) |fiber| switch (moment) {
             .before_the_call => {

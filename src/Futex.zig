@@ -11,9 +11,9 @@
 //! 2. Whoever unlinks a waiter under the lock decides its fate: a waker, or the
 //!    fiber itself when it is canceled. A wake is therefore never lost to a
 //!    fiber that reports `error.Canceled`.
-//! 3. Another thread hands the waiters it has unlinked over in `remote`, and
-//!    changes `signal`, on which an operation in the ring waits. A `Waiter` is on
-//!    the stack of its fiber, which does not go on before `delivered`.
+//! 3. A waiter is on the stack of its fiber, which does not go on before
+//!    `delivered`. This is set on the thread of the fiber, for which other threads
+//!    post the waiter to its scheduler.
 const Futex = @This();
 
 const std = @import("std");
@@ -21,18 +21,10 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const linux = std.os.linux;
 
-const Ring = @import("Ring.zig");
+const Mailbox = @import("Mailbox.zig");
 const Scheduler = @import("Scheduler.zig");
 
 buckets: [bucket_count]Bucket = @splat(.{}),
-/// Fibers waiting here. For the owner thread only.
-waiting: usize = 0,
-/// Waiters unlinked by other threads, the latest first.
-remote: std.atomic.Value(?*Waiter) = .init(null),
-/// Changes after `remote` stops being empty.
-signal: std.atomic.Value(u32) = .init(0),
-/// Waits for a change of `signal`.
-op: Ring.Op = .{ .notify = notify, .background = true },
 /// For locks, which are held for a few instructions only.
 blocking: Io,
 
@@ -77,10 +69,18 @@ const Waiter = struct {
     previous: ?*Waiter = null,
     /// In the bucket, and then in the list of those woken together.
     next: ?*Waiter = null,
-    /// For the owner thread only.
+    /// For the thread of the fiber only.
     delivered: bool = false,
+    message: Mailbox.Message = .{ .run = receive },
 
-    fn deliver(w: *Waiter, s: *Scheduler) void {
+    /// It must not be touched afterwards.
+    fn deliver(w: *Waiter) void {
+        const home = w.fiber.home;
+        if (home.isCurrent()) receive(&w.message, home) else home.mailbox.post(&w.message);
+    }
+
+    fn receive(message: *Mailbox.Message, s: *Scheduler) void {
+        const w: *Waiter = @fieldParentPtr("message", message);
         w.delivered = true;
         s.wake(w.fiber);
     }
@@ -110,8 +110,6 @@ pub fn wait(
     }
     bucket.append(&waiter);
     bucket.mutex.unlock(f.blocking);
-    f.waiting += 1;
-    defer f.waiting -= 1;
 
     const outer = self.waiting;
     defer self.waiting = outer;
@@ -144,7 +142,7 @@ pub fn leaveKernel(f: *Futex, ptr: *const u32) void {
 }
 
 /// From any thread.
-pub fn wake(f: *Futex, s: *Scheduler, ptr: *const u32, max_waiters: u32) void {
+pub fn wake(f: *Futex, ptr: *const u32, max_waiters: u32) void {
     var left = max_waiters;
     if (left == 0) return;
     const bucket = f.bucketOf(ptr);
@@ -171,76 +169,11 @@ pub fn wake(f: *Futex, s: *Scheduler, ptr: *const u32, max_waiters: u32) void {
     }
     bucket.mutex.unlock(f.blocking);
 
-    if (first) |list| if (s.isOwner()) deliverAll(s, list) else f.handOver(list);
+    while (first) |w| {
+        first = w.next;
+        w.deliver();
+    }
     if (in_kernel and left != 0) _ = wakeKernel(ptr, left);
-}
-
-fn deliverAll(s: *Scheduler, list: *Waiter) void {
-    var next: ?*Waiter = list;
-    while (next) |w| {
-        next = w.next;
-        w.deliver(s);
-    }
-}
-
-/// Passes waiters to the owner thread. They must not be touched afterwards.
-fn handOver(f: *Futex, list: *Waiter) void {
-    // `remote` is in reverse order.
-    var reversed: ?*Waiter = null;
-    var next: ?*Waiter = list;
-    while (next) |w| {
-        next = w.next;
-        w.next = reversed;
-        reversed = w;
-    }
-    var head = f.remote.load(.monotonic);
-    while (true) {
-        list.next = head;
-        head = f.remote.cmpxchgWeak(head, reversed, .release, .monotonic) orelse break;
-    }
-    // Whoever made it non-empty tells the owner.
-    if (head != null) return;
-    _ = f.signal.fetchAdd(1, .release);
-    _ = wakeKernel(&f.signal.raw, 1);
-}
-
-/// Delivers what other threads have handed over.
-fn receive(f: *Futex, s: *Scheduler) void {
-    if (f.remote.load(.monotonic) == null) return;
-    var next = f.remote.swap(null, .acquire);
-    var list: ?*Waiter = null;
-    while (next) |w| {
-        next = w.next;
-        w.next = list;
-        list = w;
-    }
-    if (list) |l| deliverAll(s, l);
-}
-
-/// Must be called before looking for a fiber to run, and no completion may be
-/// reaped before the thread blocks.
-pub inline fn listen(f: *Futex, s: *Scheduler) void {
-    if (f.waiting != 0 and f.op.state != .in_flight) f.startListening(s);
-}
-
-fn startListening(f: *Futex, s: *Scheduler) void {
-    s.ring.reserve(1);
-    var sqe: linux.io_uring_sqe = undefined;
-    prepWait(&sqe, &f.signal.raw, f.signal.load(.acquire));
-    s.ring.submit(&f.op, &sqe);
-    // Whatever comes from now on changes `signal`.
-    f.receive(s);
-}
-
-fn notify(op: *Ring.Op) void {
-    const f: *Futex = @fieldParentPtr("op", op);
-    f.receive(@fieldParentPtr("futex", f));
-}
-
-pub fn deinit(f: *Futex, s: *Scheduler) void {
-    assert(f.waiting == 0);
-    s.ring.cancel(&f.op);
-    while (f.op.state == .in_flight) s.ring.poll(1);
 }
 
 pub fn prepWait(sqe: *linux.io_uring_sqe, ptr: *const u32, expected: u32) void {

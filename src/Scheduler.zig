@@ -5,7 +5,7 @@
 //!
 //! Invariants:
 //! 1. Only the owner thread touches the ring, the ready queue and task
-//!    records. Other threads interact through `Futex` only.
+//!    records. Other threads post messages to the `Mailbox`.
 //! 2. A fiber is in exactly one `State`, and in the ready queue at most once.
 //! 3. A parked fiber checks its own condition in a loop. Wakes may be
 //!    spurious; none is lost, because `wake` is called on the owner thread
@@ -32,7 +32,7 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 
 const Context = @import("context.zig").Context;
-const Futex = @import("Futex.zig");
+const Mailbox = @import("Mailbox.zig");
 const Ring = @import("Ring.zig");
 const StackPool = @import("StackPool.zig");
 
@@ -41,11 +41,14 @@ stacks: StackPool,
 max_tasks: usize,
 main: Fiber,
 current: *Fiber,
-futex: Futex,
+/// Runs the event loop when a task has ended and no other fiber is ready.
+idle: Fiber,
+idle_stack: StackPool.Stack,
+mailbox: Mailbox = .{},
 ready: Queue = .{},
-/// A finished group task whose stack is still in use. Released by the next
-/// fiber to run.
-dead: ?*Task = null,
+/// A finished task whose stack is still in use. The next fiber to run deals
+/// with it.
+ended: ?*Task = null,
 /// Switches since completions were last looked for.
 switches: u32 = 0,
 
@@ -61,20 +64,25 @@ pub const Options = struct {
     cached_stacks: usize,
     max_tasks: usize,
     ring_entries: u16,
-    /// `Io.Threaded`
-    blocking: Io,
 };
 
 /// The calling thread becomes the owner, and its stack the main fiber.
 pub fn init(s: *Scheduler, options: Options) Ring.InitError!void {
     if (active != null) @panic("this thread has a runtime already");
+    const idle_stack = StackPool.map(idle_stack_size) catch return error.SystemResources;
+    errdefer StackPool.unmap(idle_stack);
     s.* = .{
         .ring = try .init(options.ring_entries),
         .stacks = .init(options.stack_size, options.cached_stacks),
         .max_tasks = options.max_tasks,
-        .main = .{ .state = .running, .cancel = &s.main.own_cancel },
+        .main = .{ .home = s, .state = .running, .cancel = &s.main.own_cancel },
         .current = &s.main,
-        .futex = .{ .blocking = options.blocking },
+        .idle = .{
+            .home = s,
+            .context = .init(@ptrCast(@alignCast(idle_stack.ptr + idle_stack.len)), runIdle, s),
+            .cancel = &s.idle.own_cancel,
+        },
+        .idle_stack = idle_stack,
     };
     active = s;
 }
@@ -83,19 +91,23 @@ pub fn deinit(s: *Scheduler) void {
     if (active != s) @panic("a runtime must be deinitialized on its own thread");
     if (s.current != &s.main) @panic("a runtime must not be deinitialized by one of its tasks");
     if (s.stacks.live != 0) @panic("tasks were neither awaited nor canceled");
-    s.futex.deinit(s);
+    s.mailbox.drain(s);
+    s.mailbox.deinit(&s.ring);
     s.stacks.deinit();
     s.ring.deinit();
+    StackPool.unmap(s.idle_stack);
     active = null;
     s.* = undefined;
 }
 
-/// Whether the caller runs on the owner thread, and so on a fiber.
-pub fn isOwner(s: *const Scheduler) bool {
+/// Whether the caller runs on the thread of this scheduler, and so on a fiber.
+pub fn isCurrent(s: *const Scheduler) bool {
     return active == s;
 }
 
 pub const Fiber = struct {
+    /// Runs it from beginning to end.
+    home: *Scheduler,
     context: Context = undefined,
     state: State = .parked,
     next: ?*Fiber = null,
@@ -183,10 +195,10 @@ fn switchFrom(s: *Scheduler, self: *Fiber) void {
 }
 
 fn afterSwitch(s: *Scheduler) void {
-    if (s.dead) |task| {
-        s.dead = null;
-        s.stacks.release(task.stack);
-    }
+    const task = s.ended orelse return;
+    s.ended = null;
+    // Nobody else refers to a group task.
+    if (task.group != null) s.stacks.release(task.stack) else task.publishEnd();
 }
 
 fn nextReady(s: *Scheduler) *Fiber {
@@ -195,16 +207,26 @@ fn nextReady(s: *Scheduler) *Fiber {
             s.switches = 0;
             s.ring.poll(0);
         }
-        // No completion may be reaped between this and blocking: it could be
-        // the one that listens for other threads.
-        s.futex.listen(s);
+        s.mailbox.drain(s);
         if (s.ready.pop()) |f| {
             s.switches += 1;
             return f;
         }
         s.switches = 0;
-        s.ring.poll(1);
+        s.mailbox.sleep(s);
     }
+}
+
+pub fn hasReady(s: *const Scheduler) bool {
+    return s.ready.head != null;
+}
+
+const idle_stack_size = 256 * 1024;
+
+fn runIdle(argument: *anyopaque) callconv(.c) noreturn {
+    const s: *Scheduler = @ptrCast(@alignCast(argument));
+    s.afterSwitch();
+    while (true) s.switchFrom(&s.idle);
 }
 
 // Cancellation
@@ -314,16 +336,43 @@ pub const Start = union(enum) {
 /// Lives at the top of its own stack, next to its arguments and result.
 pub const Task = struct {
     fiber: Fiber,
-    scheduler: *Scheduler,
     stack: StackPool.Stack,
     start: Start,
     context: [*]const u8,
     result: []u8,
-    /// Who waits for this future.
-    awaiter: ?*Fiber = null,
+    /// Who waits for this future, or `ended`.
+    awaiter: std.atomic.Value(?*Join) = .init(null),
     /// Null for a future.
     group: ?*Io.Group = null,
     member: Group.Member,
+
+    /// Marks a future whose stack is not in use anymore.
+    const ended: *Join = @ptrFromInt(@alignOf(Join));
+
+    /// The task may be gone right after the exchange.
+    fn publishEnd(task: *Task) void {
+        if (task.awaiter.swap(ended, .acq_rel)) |awaiter| awaiter.deliver();
+    }
+};
+
+/// On the stack of a fiber that waits for the end of something. The fiber does
+/// not go on before `done`, so whoever delivers it can still use it.
+const Join = struct {
+    fiber: *Fiber,
+    /// For the thread of the fiber only.
+    done: bool = false,
+    message: Mailbox.Message = .{ .run = receive },
+
+    fn deliver(j: *Join) void {
+        const home = j.fiber.home;
+        if (home.isCurrent()) receive(&j.message, home) else home.mailbox.post(&j.message);
+    }
+
+    fn receive(message: *Mailbox.Message, s: *Scheduler) void {
+        const j: *Join = @fieldParentPtr("message", message);
+        j.done = true;
+        s.wake(j.fiber);
+    }
 };
 
 /// Creates a task and makes it ready. Fails without side effects when there is
@@ -353,9 +402,8 @@ pub fn spawn(
     @memcpy(context_copy, context);
     const task: *Task = @ptrFromInt(task_address);
     task.* = .{
-        .fiber = .{ .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
+        .fiber = .{ .home = s, .context = .init(@ptrCast(@alignCast(task)), run, task), .cancel = &task.fiber.own_cancel },
         .member = .{ .fiber = &task.fiber, .cancel = &task.fiber.own_cancel },
-        .scheduler = s,
         .stack = stack,
         .start = start,
         .context = context_copy,
@@ -367,7 +415,7 @@ pub fn spawn(
 
 fn run(argument: *anyopaque) callconv(.c) noreturn {
     const task: *Task = @ptrCast(@alignCast(argument));
-    const s = task.scheduler;
+    const s = task.fiber.home;
     s.afterSwitch();
     switch (task.start) {
         .future => |start| start(task.context, task.result.ptr),
@@ -377,30 +425,33 @@ fn run(argument: *anyopaque) callconv(.c) noreturn {
     task.fiber.state = .finished;
     if (task.group) |group| {
         Group.remove(s, group, &task.member);
-        // Nobody else refers to a group task.
-        s.switchAwayForever(task, .release);
+        s.ended = task;
+    } else if (task.awaiter.load(.acquire)) |awaiter| {
+        // It releases the stack. On this thread it cannot run before the switch.
+        if (awaiter.fiber.home == s) awaiter.deliver() else s.ended = task;
     } else {
-        // The awaiter releases the stack. It cannot run before the switch.
-        if (task.awaiter) |awaiter| s.wake(awaiter);
-        s.switchAwayForever(task, .keep);
+        s.ended = task;
     }
-}
-
-fn switchAwayForever(s: *Scheduler, task: *Task, stack: enum { release, keep }) noreturn {
-    const next = s.nextReady();
-    next.state = .running;
+    // Not `nextReady`: it may block, and nobody would learn of the end.
+    const next = next: {
+        if (s.switches < poll_interval) if (s.ready.pop()) |f| {
+            s.switches += 1;
+            f.state = .running;
+            break :next f;
+        };
+        break :next &s.idle;
+    };
     s.current = next;
-    // Set only now: looking for a ready fiber runs on this stack.
-    if (stack == .release) s.dead = task;
     task.fiber.context.switchTo(&next.context);
     unreachable; // a finished fiber was resumed
 }
 
 /// Waits for a future and releases its task.
 pub fn join(s: *Scheduler, task: *Task, result: []u8) void {
-    assert(task.scheduler == s and task.awaiter == null);
-    task.awaiter = s.current;
-    while (task.fiber.state != .finished) s.park();
+    var j: Join = .{ .fiber = s.current };
+    if (task.awaiter.cmpxchgStrong(null, &j, .acq_rel, .acquire)) |other| {
+        assert(other == Task.ended); // only one task may wait for a future
+    } else while (!j.done) s.park();
     assert(result.len == task.result.len);
     @memcpy(result, task.result);
     s.stacks.release(task.stack);

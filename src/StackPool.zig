@@ -66,7 +66,7 @@ pub fn release(pool: *StackPool, stack: Stack) void {
     pool.cached_len += 1;
 }
 
-fn map(stack_size: usize) error{OutOfMemory}!Stack {
+pub fn map(stack_size: usize) error{OutOfMemory}!Stack {
     const len = guard_size + stack_size;
     const rc = linux.mmap(null, len, .{}, .{
         .TYPE = .PRIVATE,
@@ -84,7 +84,7 @@ fn map(stack_size: usize) error{OutOfMemory}!Stack {
     return stack;
 }
 
-fn unmap(stack: Stack) void {
+pub fn unmap(stack: Stack) void {
     const base = stack.ptr - guard_size;
     const rc = linux.munmap(@alignCast(base), guard_size + stack.len);
     assert(linux.errno(rc) == .SUCCESS);

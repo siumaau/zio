@@ -85,19 +85,19 @@ pub fn futexWait(
     const rt: *Runtime = .from(userdata);
     const s = &rt.scheduler;
     if (!rt.isOwner()) {
-        s.futex.enterKernel(ptr);
-        defer s.futex.leaveKernel(ptr);
+        rt.futex.enterKernel(ptr);
+        defer rt.futex.leaveKernel(ptr);
         return rt.blocking.vtable.futexWait(rt.blocking.userdata, ptr, expected, timeout);
     }
     try s.checkCancel();
     const deadline = deadlineFrom(rt, timeout) orelse {
         // A cancel request that came too late waits for the next cancelation
         // point.
-        if (!s.futex.wait(s, ptr, expected, .cancelable)) try s.checkCancel();
+        if (!rt.futex.wait(s, ptr, expected, .cancelable)) try s.checkCancel();
         return;
     };
-    s.futex.enterKernel(ptr);
-    defer s.futex.leaveKernel(ptr);
+    rt.futex.enterKernel(ptr);
+    defer rt.futex.leaveKernel(ptr);
     var sqe: linux.io_uring_sqe = undefined;
     Futex.prepWait(&sqe, ptr, expected);
     const result = s.perform(&sqe, &deadline, .cancelable);
@@ -114,16 +114,16 @@ pub fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u
     const rt: *Runtime = .from(userdata);
     const s = &rt.scheduler;
     if (!rt.isOwner()) {
-        s.futex.enterKernel(ptr);
-        defer s.futex.leaveKernel(ptr);
+        rt.futex.enterKernel(ptr);
+        defer rt.futex.leaveKernel(ptr);
         return rt.blocking.vtable.futexWaitUncancelable(rt.blocking.userdata, ptr, expected);
     }
-    _ = s.futex.wait(s, ptr, expected, .uncancelable);
+    _ = rt.futex.wait(s, ptr, expected, .uncancelable);
 }
 
 pub fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
-    const s = &Runtime.from(userdata).scheduler;
-    s.futex.wake(s, ptr, max_waiters);
+    const rt: *Runtime = .from(userdata);
+    rt.futex.wake(ptr, max_waiters);
 }
 
 /// For words that only `Futex.wakeKernel` is used on. Not a cancelation point.

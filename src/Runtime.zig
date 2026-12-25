@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Ring = @import("Ring.zig");
 pub const Scheduler = @import("Scheduler.zig");
+const Futex = @import("Futex.zig");
 const batch = @import("batch.zig");
 const files = @import("files.zig");
 const net = @import("net.zig");
@@ -22,6 +23,7 @@ const slot = @import("offload.zig").slot;
 
 gpa: Allocator,
 scheduler: Scheduler,
+futex: Futex,
 /// Runs what the ring cannot do, and all calls from other threads.
 threaded: Io.Threaded,
 /// `threaded.io()`
@@ -59,6 +61,7 @@ pub fn init(rt: *Runtime, gpa: Allocator, options: Options) InitError!void {
     rt.* = .{
         .gpa = gpa,
         .scheduler = undefined,
+        .futex = .{ .blocking = rt.threaded.io() },
         .threaded = .init(gpa, .{ .argv0 = options.argv0, .environ = options.environ }),
         .blocking = rt.threaded.io(),
         .offload_permits = .{ .permits = @max(options.offload_limit, 1) },
@@ -69,7 +72,6 @@ pub fn init(rt: *Runtime, gpa: Allocator, options: Options) InitError!void {
         .cached_stacks = options.cached_stacks,
         .max_tasks = options.max_tasks,
         .ring_entries = options.ring_entries,
-        .blocking = rt.blocking,
     });
 }
 
@@ -93,7 +95,7 @@ pub fn from(userdata: ?*anyopaque) *Runtime {
 }
 
 pub fn isOwner(rt: *const Runtime) bool {
-    return rt.scheduler.isOwner();
+    return rt.scheduler.isCurrent();
 }
 
 /// Waits up to `patience` for a permit. The caller goes ahead in any case, and
