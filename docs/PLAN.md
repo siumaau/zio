@@ -1,9 +1,9 @@
 # Plan: an evented `std.Io` for Zig
 
 Status: M0 to M6 are implemented and reviewed. The upstream suite passed 1000
-times each in Debug and ReleaseSafe. Not done: a run of the CI workflow, any run
-on aarch64, and the comparison with other runtimes. Where the code differs from
-the first proposal, this text was updated.
+times each in Debug and ReleaseSafe. CI passes on Linux 7.0. Not done: any run on
+aarch64, and the comparison with other runtimes. Where the code differs from the
+first proposal, this text was updated.
 Baseline: Zig 0.17.1, Linux x86_64. std paths are relative to `lib/std`.
 
 ## Goal
