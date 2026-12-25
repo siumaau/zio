@@ -53,19 +53,36 @@ pub fn build(b: *std.Build) void {
     b.step("test-own", "Run the tests of this project").dependOn(&own.step);
     test_step.dependOn(&own.step);
 
-    const example = b.addExecutable(.{
-        .name = "echo",
+    var examples: [2]*std.Build.Step.Compile = undefined;
+    for (&examples, [_][]const u8{ "echo", "http" }, [_][]const u8{ "example", "example-http" }) |*example, name, step| {
+        example.* = b.addExecutable(.{
+            .name = b.fmt("example-{s}", .{name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zio", .module = zio }},
+            }),
+        });
+        const run_example = b.addRunArtifact(example.*);
+        run_example.addPassthruArgs();
+        b.step(step, b.fmt("Run the {s} server", .{name})).dependOn(&run_example.step);
+        test_step.dependOn(&example.*.step);
+    }
+
+    const example_test = b.addExecutable(.{
+        .name = "example",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/echo.zig"),
+            .root_source_file = b.path("tests/example.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zio", .module = zio }},
         }),
     });
-    const run_example = b.addRunArtifact(example);
-    run_example.addPassthruArgs();
-    b.step("example", "Run the echo server").dependOn(&run_example.step);
-    test_step.dependOn(&example.step);
+    const run_example_test = b.addRunArtifact(example_test);
+    run_example_test.addArtifactArg(examples[1]);
+    run_example_test.has_side_effects = true;
+    b.step("test-example", "Test the HTTP example").dependOn(&run_example_test.step);
+    test_step.dependOn(&run_example_test.step);
 
     const slots = b.addExecutable(.{
         .name = "slots",

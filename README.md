@@ -26,7 +26,10 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`zig build example -- 7000` runs a [TCP echo server](examples/echo.zig).
+[examples/http.zig](examples/http.zig) is an HTTP server to start your own from:
+`zig build example-http -- --port=8080`. It has time limits, a limit on
+connections, ends in order on SIGTERM, and uses `std.Io.Threaded` where io_uring
+is not available. [examples/echo.zig](examples/echo.zig) is as small as possible.
 
 ## Requirements
 
@@ -83,6 +86,7 @@ pub fn main(init: std.process.Init) !void {
 | `test-fatal` | Mistakes that must stop the program. |
 | `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it, or with `-Dplacement=balanced` where it would in a program. |
 | `soak` | An HTTP service made of `std.http`, with clients that check every byte, stall, hang up, send garbage or are canceled, and a server that is shut down under load. Not part of `test`. `-- --seconds=`, `--workers=`, `--clients=`, `--seed=` |
+| `test-example` | The HTTP example as a process of its own: answers, limits, and its end, also without io_uring. |
 | `test-harness` | Whether the above would notice: known good and known bad subjects. |
 
 Each test runs in a process of its own, which must not hang, leak memory or
