@@ -86,6 +86,8 @@ pub const Request = struct {
     address: Threaded.PosixAddress,
     read: ReadVector,
     write: WriteVector,
+    /// Where a streaming operation on a file started. Null without positions.
+    position: ?u64,
 
     pub const Step = union(enum) {
         /// Submit the entry that was prepared.
@@ -104,11 +106,13 @@ pub const Request = struct {
             .file_read_streaming => |*o| {
                 r.read.fill(o.data);
                 if (r.read.len == 0) return .{ .result = .{ .file_read_streaming = 0 } };
+                r.position = positionOf(o.file);
                 sqe.prep_readv(o.file.handle, r.read.slice(), current_position);
             },
             .file_write_streaming => |*o| {
                 r.write.fill(o.header, o.data, o.splat);
                 if (r.write.len == 0) return .{ .result = .{ .file_write_streaming = 0 } };
+                r.position = positionOf(o.file);
                 sqe.prep_writev(o.file.handle, r.write.slice(), current_position);
             },
             .device_io_control => unreachable, // has no ring operation
@@ -170,12 +174,18 @@ pub const Request = struct {
         const errno = Ring.errnoOf(raw);
         const n: usize = @max(raw, 0);
         return switch (r.operation) {
-            .file_read_streaming => .{ .file_read_streaming = switch (errno) {
-                .SUCCESS => if (n == 0) error.EndOfStream else n,
+            .file_read_streaming => |*o| .{ .file_read_streaming = switch (errno) {
+                .SUCCESS => if (n == 0) error.EndOfStream else n: {
+                    r.movePosition(o.file, n, r.read.slice());
+                    break :n n;
+                },
                 else => readStreamingError(errno),
             } },
-            .file_write_streaming => .{ .file_write_streaming = switch (errno) {
-                .SUCCESS => n,
+            .file_write_streaming => |*o| .{ .file_write_streaming = switch (errno) {
+                .SUCCESS => n: {
+                    r.movePosition(o.file, n, r.write.iovecs[0..r.write.len]);
+                    break :n n;
+                },
                 else => writeStreamingError(errno),
             } },
             .device_io_control => unreachable,
@@ -206,6 +216,26 @@ pub const Request = struct {
                 return .{ .net_send = .{ null, r.sent } };
             },
         };
+    }
+
+    /// If the kernel transfers a part and then fails, because the disk is full
+    /// for example, the ring reports the part but leaves the position where it
+    /// was. The next transfer would go to the same place, and overwrite what was
+    /// written. System calls do move it in that case.
+    fn movePosition(r: *const Request, file: File, n: usize, vectors: anytype) void {
+        const before = r.position orelse return;
+        var requested: usize = 0;
+        for (vectors) |vector| requested += vector.len;
+        if (n == requested or n == 0) return;
+        if (positionOf(file) != before) return;
+        const flags = linux.fcntl(file.handle, linux.F.GETFL, 0);
+        const append = linux.errno(flags) == .SUCCESS and
+            @as(linux.O, @bitCast(@as(u32, @truncate(flags)))).APPEND and
+            r.operation == .file_write_streaming;
+        _ = if (append)
+            linux.lseek(file.handle, 0, linux.SEEK.END)
+        else
+            linux.lseek(file.handle, @intCast(before + n), linux.SEEK.SET);
     }
 
     /// The result to report if the operation stops here because of a cancel
@@ -285,6 +315,12 @@ pub const Request = struct {
         return .{ null, count };
     }
 };
+
+/// Null for files without one, such as pipes.
+fn positionOf(file: File) ?u64 {
+    const rc = linux.lseek(file.handle, 0, linux.SEEK.CUR);
+    return if (linux.errno(rc) == .SUCCESS) rc else null;
+}
 
 fn receiveFlags(flags: net.ReceiveFlags) u32 {
     var bits: u32 = 0;
