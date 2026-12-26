@@ -102,8 +102,20 @@ const Client = struct {
         const url = try std.mem.print(&url_buffer, "https://{s}:{d}/file", .{ host, port });
         var body: Io.Writer.Allocating = .init(c.client.allocator);
         defer body.deinit();
-        const result = try c.client.fetch(.{ .location = .{ .url = url }, .response_writer = &body.writer, .keep_alive = false });
-        if (result.status != .ok) return error.BadStatus;
+        // Not `fetch`, which panics if the connection fails within the body.
+        var request = try c.client.request(.GET, try .parse(url), .{ .keep_alive = false });
+        defer request.deinit();
+        const connection = request.connection.?;
+        request.sendBodiless() catch return connection.stream_writer.err.?;
+        var response = request.receiveHead(&.{}) catch |err| switch (err) {
+            error.ReadFailed => return connection.getReadError().?,
+            else => |e| return e,
+        };
+        if (response.head.status != .ok) return error.BadStatus;
+        _ = response.reader(&.{}).streamRemaining(&body.writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse connection.getReadError().?,
+            error.WriteFailed => return error.OutOfMemory,
+        };
         if (!std.mem.eql(u8, expected, body.written())) return error.BadContents;
     }
 };

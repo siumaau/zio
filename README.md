@@ -113,6 +113,10 @@ reorders packets, and random programs run for 20 minutes.
   a wrong answer. This happens with every `Io`. Before `Request.deinit`, set
   `request.connection.?.closing = true` if anything went wrong. `Client.fetch`
   does not do that, so do not cancel it if the client is used again.
+* `std.http.Client.fetch` of Zig 0.17.1 panics, or worse without safety checks, if
+  the connection fails or the task is canceled while the body arrives. This too
+  happens with every `Io`. Use `Client.request`, as in
+  [tests/https.zig](tests/https.zig).
 * `std.Io.Threaded` of Zig 0.17.1 crashes when a batch receives datagrams on
   several sockets, and some of them have arrived already. This runtime does not.
 
