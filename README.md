@@ -113,12 +113,22 @@ reorders packets, and random programs run for 20 minutes.
   a wrong answer. This happens with every `Io`. Before `Request.deinit`, set
   `request.connection.?.closing = true` if anything went wrong. `Client.fetch`
   does not do that, so do not cancel it if the client is used again.
+  [#30165](https://codeberg.org/ziglang/zig/issues/30165) fixed this only for a
+  failure to receive the head of the response.
 * `std.http.Client.fetch` of Zig 0.17.1 panics, or worse without safety checks, if
   the connection fails or the task is canceled while the body arrives. This too
   happens with every `Io`. Use `Client.request`, as in
-  [tests/https.zig](tests/https.zig).
+  [tests/https.zig](tests/https.zig). Reported as
+  [#36296](https://codeberg.org/ziglang/zig/issues/36296) and
+  [#37616](https://codeberg.org/ziglang/zig/issues/37616), still open.
 * `std.Io.Threaded` of Zig 0.17.1 crashes when a batch receives datagrams on
   several sockets, and some of them have arrived already. This runtime does not.
+  Probably [#36190](https://codeberg.org/ziglang/zig/issues/36190), which is fixed
+  on the master branch of Zig, but not in 0.17.1.
+* `std.Io.Threaded` of Zig 0.17.1 can end a wait with a timeout up to 1 ms early,
+  because it rounds the time left down to milliseconds. This runtime does not.
+
+The state of the reports is that of 2026-12-25. Check them when updating Zig.
 
 ## License
 
