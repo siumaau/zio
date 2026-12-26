@@ -70,6 +70,9 @@ is not available. [examples/echo.zig](examples/echo.zig) is as small as possible
   report it block the runtime.
 * Sending files over sockets directly is not implemented, as in
   `std.Io.Threaded`. `std` falls back to copying.
+* When a disk is full, io_uring may write a part of the data to a file without
+  moving its position (on Linux 6.7 to 7.4 at least), so that the next write would overwrite
+  it. The runtime then moves the position itself.
 * Canceling an operation waits until the kernel has let go of it. If it
   succeeded in the meantime, the result is kept, and the request stays pending
   for the next cancelation point.
@@ -82,6 +85,8 @@ is not available. [examples/echo.zig](examples/echo.zig) is as small as possible
 |---|---|
 | `test-upstream` | The tests of `std.Io` from the Zig repository, [unmodified](tests/upstream). Upstream skips one of the 53 unconditionally; it is run here as an additional test. |
 | `test-own` | Tests of this project, and 72 adapted from lalinsky/zio, some from Go: threads, exhaustion, failing system calls, and canceling a program at each of its calls. |
+| `test-random` | Random programs, run here and on `std.Io.Threaded`, which must have the same results: files, names, tasks, canceling, queues, locks, connections, batches. `-- --seconds=`, `--seed=`, `--max_tasks=` |
+| `test-https` | Requests over TLS to the server of OpenSSL, whose command must be installed. Not part of `test`. |
 | `test-lifecycle` | Data, cancel requests and deadlines racing one another, with stacks and descriptors reused at once. `-Diterations`, `-Dentries`, `-Dseed` |
 | `test-fatal` | Mistakes that must stop the program. |
 | `test-own -Dworkers=4` | The same, or `test-upstream`, with several threads. Every task then starts on another one than the task that started it, or with `-Dplacement=balanced` where it would in a program. |
@@ -94,9 +99,12 @@ leave descriptors open. An unexpected skip is a failure. Arguments for the
 runner go after `--`: `--filter=`, `--repeat=`, `--timeout=`, `--jobs=`,
 `--cwd=`.
 
+`-Dlibc` links the tests with libc.
+
 Every night the tests run on Linux 6.7, 6.12, 6.18 and 7.4 in virtual machines
 ([tools/kernel.sh](tools/kernel.sh)), and the HTTP service for an hour, with a new
-seed each time.
+seed each time. The service also runs on a network that loses, repeats and
+reorders packets, and random programs run for 20 minutes.
 
 ## Known problems in std
 
@@ -105,6 +113,8 @@ seed each time.
   a wrong answer. This happens with every `Io`. Before `Request.deinit`, set
   `request.connection.?.closing = true` if anything went wrong. `Client.fetch`
   does not do that, so do not cancel it if the client is used again.
+* `std.Io.Threaded` of Zig 0.17.1 crashes when a batch receives datagrams on
+  several sockets, and some of them have arrived already. This runtime does not.
 
 ## License
 

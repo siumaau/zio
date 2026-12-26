@@ -24,6 +24,25 @@ jobs:
       - run: zig build test-own test-upstream -Doptimize=${{ matrix.optimize }} -Dworkers=4 -Dplacement=balanced -- --repeat=3
       # File reads take another path in the kernel there.
       - run: zig build test-own -Doptimize=${{ matrix.optimize }} -- --cwd=/dev/shm
+      - run: zig build test-random -Doptimize=${{ matrix.optimize }} -Dworkers=4 -- --seed=${{ github.run_id }}
+      - run: zig build test-https -Doptimize=${{ matrix.optimize }}
       - run: zig build test-lifecycle -Doptimize=${{ matrix.optimize }} -Diterations=100000
       - run: zig build soak -Doptimize=${{ matrix.optimize }} -- --seconds=20
       - run: zig build soak -Doptimize=${{ matrix.optimize }} -- --seconds=20 --workers=4
+
+  # Without safety checks, and with libc, which has its own idea of threads.
+  builds:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        options: [-Doptimize=fast, -Doptimize=small, -Doptimize=safe -Dlibc, -Doptimize=fast -Dlibc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test-own test-upstream test-fatal test-lifecycle test-random ${{ matrix.options }}
+      - run: zig build test-own test-upstream test-random ${{ matrix.options }} -Dworkers=4 -Dplacement=balanced

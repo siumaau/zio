@@ -19,6 +19,8 @@ pub fn build(b: *std.Build) void {
     const placement = b.option(Placement, "placement", "Where tasks start in tests with several workers") orelse .scattered;
     const verbose = b.option(bool, "verbose", "Print details in tests") orelse false;
 
+    const libc: ?bool = if (b.option(bool, "libc", "Link the tests with libc") orelse false) true else null;
+
     const zio = b.addModule("zio", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -34,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .workers = workers,
         .placement = placement,
         .verbose = verbose,
+        .libc = libc,
     };
 
     const test_step = b.step("test", "Run all tests");
@@ -61,6 +64,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
                 .target = target,
                 .optimize = optimize,
+                .link_libc = libc,
                 .imports = &.{.{ .name = "zio", .module = zio }},
             }),
         });
@@ -122,6 +126,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/lifecycle.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = libc,
             .imports = &.{.{ .name = "zio", .module = zio }},
         }),
     });
@@ -141,6 +146,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/soak.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = libc,
             .imports = &.{.{ .name = "zio", .module = zio }},
         }),
     });
@@ -149,9 +155,40 @@ pub fn build(b: *std.Build) void {
     run_soak.has_side_effects = true;
     b.step("soak", "Run an HTTP service with good and bad clients").dependOn(&run_soak.step);
 
+    const random = b.addExecutable(.{
+        .name = "random",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/random.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = libc,
+            .imports = &.{.{ .name = "zio", .module = zio }},
+        }),
+    });
+    const run_random = b.addRunArtifact(random);
+    run_random.addArg(b.fmt("--workers={d}", .{workers}));
+    run_random.addPassthruArgs();
+    run_random.has_side_effects = true;
+    b.step("test-random", "Compare random programs with Io.Threaded").dependOn(&run_random.step);
+    test_step.dependOn(&run_random.step);
+
+    const https = b.addExecutable(.{
+        .name = "https",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/https.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = libc,
+            .imports = &.{.{ .name = "zio", .module = zio }},
+        }),
+    });
+    const run_https = b.addRunArtifact(https);
+    run_https.has_side_effects = true;
+    b.step("test-https", "Test requests over TLS. Needs the openssl command.").dependOn(&run_https.step);
+
     // To run them elsewhere. See tools/kernel.sh.
     const install_step = b.step("install-tests", "Install the test programs without running them");
-    for ([_]*std.Build.Step.Compile{ soak, lifecycle, own.producer.?, upstream.producer.? }) |program|
+    for ([_]*std.Build.Step.Compile{ soak, random, lifecycle, own.producer.?, upstream.producer.? }) |program|
         install_step.dependOn(&b.addInstallArtifact(program, .{}).step);
 
     // The harness has to work on known ground, and to notice trouble.
@@ -181,6 +218,7 @@ const Suite = struct {
     workers: u16,
     placement: Placement,
     verbose: bool,
+    libc: ?bool,
 
     fn upstream(s: Suite, backend: Backend, manifest: []const u8) *std.Build.Step.Run {
         const b = s.b;
@@ -225,6 +263,7 @@ const Suite = struct {
                 .root_source_file = root,
                 .target = s.target,
                 .optimize = s.optimize,
+                .link_libc = s.libc,
                 .imports = &.{
                     .{ .name = "backend", .module = backend_module },
                     .{ .name = "zio", .module = s.zio },

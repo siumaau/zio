@@ -23,6 +23,49 @@ jobs:
       - run: zig build test-own test-upstream -Doptimize=safe -Dworkers=${{ matrix.workers }} -Dplacement=balanced -- --repeat=20
       - run: zig build soak -Doptimize=safe -- --seconds=3600 --report=300 --workers=${{ matrix.workers }} --seed=${{ github.run_id }}
 
+  # Programs nobody thought of, compared with Io.Threaded
+  random:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        options: [--workers=1, --workers=4, --workers=1 --max_tasks=1, --workers=4 --max_tasks=30]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test-random -Doptimize=safe -- --seconds=1200 --seed=${{ github.run_id }} ${{ matrix.options }}
+
+  # Packets are late, lost, doubled and out of order.
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [1, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build install-tests -Doptimize=safe -p out
+      - run: |
+          sudo modprobe sch_netem || {
+            sudo apt-get update -q
+            sudo apt-get install -qy linux-modules-extra-$(uname -r)
+            sudo modprobe sch_netem
+          }
+      # In a network of its own
+      - run: |
+          sudo unshare -n sh -c '
+            ip link set lo up &&
+            tc qdisc add dev lo root netem delay 2ms 1ms loss 1% duplicate 1% reorder 5% &&
+            exec out/bin/soak --seconds=900 --report=60 --patience=20000 --workers=${{ matrix.workers }} --seed=${{ github.run_id }}'
+
   kernel:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -54,9 +97,10 @@ jobs:
       - run: |
           tools/kernel.sh ~/kernels ${{ matrix.version }} out/1/bin/* tests/upstream.manifest -- '
             ./own-zio --timeout=60 && ./upstream-zio --manifest=upstream.manifest --timeout=60 &&
-            ./lifecycle 8 200000 ${{ github.run_id }} && ./soak --seconds=240 --report=60 --seed=${{ github.run_id }}'
+            ./lifecycle 8 200000 ${{ github.run_id }} && ./random --seconds=60 --seed=${{ github.run_id }} &&
+            ./soak --seconds=240 --report=60 --seed=${{ github.run_id }}'
       - run: |
           tools/kernel.sh ~/kernels ${{ matrix.version }} out/4/bin/* tests/{upstream,parallel}.manifest -- '
             ./own-zio --exceptions=parallel.manifest --timeout=60 &&
             ./upstream-zio --manifest=upstream.manifest --timeout=60 &&
-            ./soak --seconds=240 --report=60 --workers=4 --seed=${{ github.run_id }}'
+            ./random --seconds=60 --workers=4 --seed=${{ github.run_id }} && ./soak --seconds=240 --report=60 --workers=4 --seed=${{ github.run_id }}'
